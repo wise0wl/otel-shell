@@ -1,0 +1,208 @@
+name: Packages
+
+# Builds distro packages for an existing release and attaches them to it:
+#   - .deb for Debian 12 "bookworm" (oldstable) and Debian 13 "trixie" (stable)
+#   - .rpm (noarch) for RHEL-compatible systems (Rocky, Alma, RHEL, Fedora, Amazon Linux)
+# Then publishes the .debs to an apt repository on the gh-pages branch (GitHub Pages).
+#
+# Called by release.yml after a release is cut. Run it by hand (Actions -> Packages -> Run
+# workflow) to rebuild packages for a tag, for example after changing packaging/.
+#
+# Optional repository secrets for a signed apt repository:
+#   APT_GPG_PRIVATE_KEY   ASCII-armored private key (gpg --armor --export-secret-keys KEYID)
+#   APT_GPG_PASSPHRASE    its passphrase, if it has one
+on:
+  workflow_call:
+    inputs:
+      tag:
+        description: Release tag, for example v0.1.0
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag, for example v0.1.0
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  deb:
+    name: .deb (${{ matrix.suite }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suite: bookworm, image: "debian:bookworm", suffix: deb12 }   # Debian 12, oldstable
+          - { suite: trixie,   image: "debian:trixie",   suffix: deb13 }   # Debian 13, stable
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Check the tag matches otel.sh
+        run: |
+          version=$(sed -n 's/^_OTEL_VERSION="\(.*\)"/\1/p' otel.sh)
+          [ "v$version" = "${{ inputs.tag }}" ] \
+            || { echo "::error::Tag ${{ inputs.tag }} does not match otel.sh version $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Build the package in ${{ matrix.image }}
+        run: |
+          mkdir -p dist
+          docker run --rm -v "$PWD:/src" -w /src \
+            -e MAINTAINER="${{ github.repository_owner }} <noreply@users.noreply.github.com>" \
+            -e HOMEPAGE="${{ github.server_url }}/${{ github.repository }}" \
+            ${{ matrix.image }} \
+            sh packaging/build-deb.sh "$VERSION" "${{ matrix.suffix }}" dist
+
+      - name: Smoke test (install and run in ${{ matrix.image }})
+        run: |
+          docker run --rm -v "$PWD/dist:/dist:ro" ${{ matrix.image }} sh -ec '
+            apt-get update -qq
+            apt-get install -y -qq /dist/*.deb
+            dpkg -L otel-shell
+            test -f /usr/share/man/man3/otel.sh.3.gz
+            out=$(OTEL_LOGS_EXPORTER=console OTEL_SHELL_BATCH_MODE=false otel-wrap echo hello-from-otel 2>&1)
+            printf "%s\n" "$out" | grep -q hello-from-otel
+            printf "%s\n" "$out" | grep -q "\"stringValue\""
+          '
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-${{ matrix.suite }}
+          path: dist/*.deb
+          if-no-files-found: error
+
+  rpm:
+    name: .rpm (noarch)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - name: Check the tag matches otel.sh
+        run: |
+          version=$(sed -n 's/^_OTEL_VERSION="\(.*\)"/\1/p' otel.sh)
+          [ "v$version" = "${{ inputs.tag }}" ] \
+            || { echo "::error::Tag ${{ inputs.tag }} does not match otel.sh version $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+
+      - name: Build the package in Rocky Linux 9
+        run: |
+          mkdir -p dist
+          docker run --rm -v "$PWD:/src" -w /src \
+            -e PKG_URL="${{ github.server_url }}/${{ github.repository }}" \
+            rockylinux:9 sh -ec "dnf -y -q install rpm-build && sh packaging/build-rpm.sh '$VERSION' dist"
+
+      - name: Smoke test (install and run on Rocky 8, Rocky 9, Fedora)
+        run: |
+          for image in rockylinux:8 rockylinux:9 fedora:latest; do
+            echo "::group::$image"
+            docker run --rm -v "$PWD/dist:/dist:ro" "$image" sh -ec '
+              dnf -y -q install /dist/*.rpm
+              rpm -ql otel-shell
+              test -f /usr/share/man/man3/otel.sh.3*
+              out=$(OTEL_LOGS_EXPORTER=console OTEL_SHELL_BATCH_MODE=false otel-wrap echo hello-from-otel 2>&1)
+              printf "%s\n" "$out" | grep -q hello-from-otel
+              printf "%s\n" "$out" | grep -q "\"stringValue\""
+            '
+            echo "::endgroup::"
+          done
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rpm
+          path: dist/*.rpm
+          if-no-files-found: error
+
+  attach:
+    name: Attach packages to the release
+    needs: [deb, rpm]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: pkgs
+          merge-multiple: true
+
+      - name: Upload to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd pkgs
+          ls -l
+          sha256sum *.deb *.rpm > SHA256SUMS-packages
+          gh release upload "${{ inputs.tag }}" *.deb *.rpm SHA256SUMS-packages \
+            --clobber --repo "${{ github.repository }}"
+
+  apt-repo:
+    name: Publish apt repository (GitHub Pages)
+    needs: [deb]
+    runs-on: ubuntu-latest
+    # one publisher at a time: each run pushes to the same branch
+    concurrency:
+      group: apt-repo
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: debs
+
+      - name: Import the signing key
+        id: gpg
+        env:
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "$APT_GPG_PRIVATE_KEY" ]; then
+            echo "::warning::APT_GPG_PRIVATE_KEY is not set: the apt repository will be unsigned"
+            exit 0
+          fi
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          keyid=$(gpg --batch --list-secret-keys --with-colons | awk -F: '/^sec/ {print $5; exit}')
+          echo "keyid=$keyid" >> "$GITHUB_OUTPUT"
+
+      - name: Check out (or create) gh-pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          url="https://x-access-token:${GH_TOKEN}@github.com/${{ github.repository }}.git"
+          if git ls-remote --exit-code --heads "$url" gh-pages >/dev/null 2>&1; then
+            git clone --quiet --depth 1 --branch gh-pages "$url" site
+          else
+            git init --quiet -b gh-pages site
+            git -C site remote add origin "$url"
+          fi
+
+      - name: Add the packages and regenerate metadata
+        env:
+          APT_GPG_KEY_ID: ${{ steps.gpg.outputs.keyid }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq apt-utils
+          for suite in bookworm trixie; do
+            sh packaging/apt/update-repo.sh "$PWD/site" "$suite" debs/deb-"$suite"/*.deb
+          done
+          cat > site/index.html <<EOF
+          <!doctype html><meta charset="utf-8"><title>otel-shell apt repository</title>
+          <h1>otel-shell apt repository</h1>
+          <p>See the <a href="${{ github.server_url }}/${{ github.repository }}#install-from-the-apt-repository">README</a> for setup instructions.</p>
+          EOF
+
+      - name: Commit and push
+        run: |
+          cd site
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -q -m "apt repository: ${{ inputs.tag }}" || { echo "nothing to commit"; exit 0; }
+          git push origin HEAD:gh-pages

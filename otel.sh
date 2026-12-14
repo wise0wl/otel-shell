@@ -6,8 +6,8 @@
 # Compatible with: bash 3.2+, bash 4.x, zsh 5+
 # Protocol:       OTLP/HTTP JSON (Content-Type: application/json)
 # Dependencies:   curl, awk, sed, mktemp, openssl or /dev/urandom
-# Optional:       python3 (nanosecond timestamps on macOS, robust JSON escaping)
-#                 xxd (spec-compliant base64 encoding of trace/span IDs)
+# No python, perl, xxd or base64 needed: JSON escaping, base64 of trace/span IDs,
+# metric IDs and timestamps are all done with shell builtins (no forks).
 #
 # Usage:
 #   . /path/to/otel.sh
@@ -15,8 +15,9 @@
 #   export OTEL_EXPORTER_OTLP_ENDPOINT="http://localhost:4318"
 #   otel_init
 #   otel_log_info "Hello from shell!" "version=1.0" "env=prod"
-#   span_id=$(otel_span_start "my-operation")
-#   otel_span_end "$span_id" "OK"
+#   otel_span_start "my-operation"   # call directly, NOT inside $(...)
+#   my_span="$_OTEL_SPAN_ID"
+#   otel_span_end "$my_span" "OK"
 #   otel_flush  # also called automatically on EXIT
 #
 # Supported OTEL_ environment variables: see otel_init() below.
@@ -47,6 +48,19 @@ fi
 
 # ── Internal State ────────────────────────────────────────────────────────────
 _OTEL_INITIALIZED=0
+_OTEL_TS_MODE=""         # realtime | printf | date  (set by _otel_ts_detect)
+_OTEL_TS_LAST_SEC=0
+_OTEL_TS_SEQ=0
+_OTEL_NOW_NS=""
+_OTEL_SEC_BASE=""       # epoch - $SECONDS (bash 3.x clock)
+_OTEL_SEC_SYNC=0        # $SECONDS at last sync with `date`
+_OTEL_SEC_LAST=0
+_OTEL_AMEMO_KEY=$'\002'  # attrs memo (see _otel_attrs_prepare)
+_OTEL_AMEMO_JSON=""
+_OTEL_AMEMO_H=""
+_OTEL_METRIC_INTERVAL_S=60
+_OTEL_METRICS_MAX_BATCH=500
+_OTEL_GAUGE_KEEP=0
 _OTEL_TMPDIR=""
 _OTEL_BG_PID=""
 _OTEL_TRACE_ID=""
@@ -94,40 +108,87 @@ _otel_debug() {
 
 _otel_warn() { printf '[otel:warn] %s\n' "$*" >&2; }
 
-_otel_timestamp_ns() {
-    # Returns nanoseconds-since-epoch as a string (no trailing newline guaranteed)
+_otel_ts_detect() {
+    # Pick the cheapest clock available. None of these fork except "date".
+    #   realtime : $EPOCHREALTIME (zsh via zsh/datetime, bash 5.0+): microseconds
+    #   printf   : printf '%(%s)T' builtin (bash 4.2+): whole seconds
+    #   seconds  : $SECONDS + a base synced from `date` every 10s (bash 3.x-4.1): whole
+    #              seconds, ~one fork per 10s. Re-syncs at once if $SECONDS goes backwards
+    #              (script did SECONDS=0); a script that sets SECONDS *forward* skews
+    #              timestamps until the next 10s re-sync.
+    #   date     : `date +%s` (anything else): whole seconds, one fork per call
+    # Whole-second clocks get emulated sub-second precision (see _otel_now_ns).
     if [ "$_OTEL_SHELL" = "zsh" ]; then
-        # zsh: EPOCHREALTIME gives microsecond precision ("1700000000.123456")
-        zmodload zsh/datetime 2>/dev/null || true
-        local epoch="$EPOCHREALTIME"
-        local secs="${epoch%%.*}"
-        local frac="${epoch##*.}"
-        # Pad frac to 9 digits for nanoseconds
-        while [ "${#frac}" -lt 9 ]; do frac="${frac}0"; done
-        printf '%s%s' "$secs" "${frac%"${frac#?????????}"}"  # first 9 chars
-        return
+        if zmodload zsh/datetime 2>/dev/null && [ -n "${EPOCHREALTIME:-}" ]; then
+            _OTEL_TS_MODE="realtime"; return 0
+        fi
+    elif [ "$_OTEL_SHELL" = "bash" ]; then
+        if [ -n "${EPOCHREALTIME:-}" ]; then
+            _OTEL_TS_MODE="realtime"; return 0
+        fi
+        local _t
+        if printf -v _t '%(%s)T' -1 2>/dev/null; then
+            case "$_t" in ''|*[!0-9]*) ;; *) _OTEL_TS_MODE="printf"; return 0 ;; esac
+        fi
+        # bash 3.x/4.0/4.1: $SECONDS is whole epoch seconds since shell start, so
+        # epoch = base + $SECONDS with `date` consulted only to (re)sync the base.
+        if [ -n "${SECONDS+x}" ]; then
+            _OTEL_TS_MODE="seconds"; return 0
+        fi
     fi
-    # GNU date (%N = nanoseconds — not available on macOS)
-    if _otel_cmd_available date; then
-        local ts
-        ts=$(date '+%s%N' 2>/dev/null)
-        case "$ts" in
-            *N|*n) ;;   # macOS: %N not supported, fell through as literal 'N'
-            *) printf '%s' "$ts"; return ;;
-        esac
+    _OTEL_TS_MODE="date"
+}
+
+_otel_seconds_sync() {
+    # Read $SECONDS before and after `date`; retry if a second boundary fell in between.
+    local a b e
+    while :; do
+        a="$SECONDS"; e=$(date +%s); b="$SECONDS"
+        [ "$a" = "$b" ] && break
+    done
+    _OTEL_SEC_BASE=$(( e - a ))
+    _OTEL_SEC_SYNC="$a"
+}
+
+_otel_now_ns() {
+    # Sets _OTEL_NOW_NS to nanoseconds since the epoch. Call this directly (not
+    # inside $(...)) so it costs no fork and the emulation counter persists.
+    local secs frac t
+    case "$_OTEL_TS_MODE" in
+        realtime)
+            t="$EPOCHREALTIME"
+            secs="${t%%[.,]*}"                      # decimal separator may be , in some locales
+            frac="${t#*[.,]}000000"
+            frac="${frac%"${frac#??????}"}"         # first 6 digits (microseconds)
+            _OTEL_NOW_NS=$(( secs * 1000000000 + 10#$frac * 1000 ))
+            return 0 ;;
+        printf) printf -v secs '%(%s)T' -1 ;;
+        seconds)
+            if [ -z "$_OTEL_SEC_BASE" ] || [ "$SECONDS" -lt "$_OTEL_SEC_LAST" ] \
+               || [ $(( SECONDS - _OTEL_SEC_SYNC )) -ge 10 ]; then
+                _otel_seconds_sync
+            fi
+            _OTEL_SEC_LAST="$SECONDS"
+            secs=$(( _OTEL_SEC_BASE + SECONDS )) ;;
+        *)      secs=$(date +%s) ;;
+    esac
+    # Emulated precision: records in the same second get strictly increasing
+    # offsets of 1 microsecond so their order is preserved.
+    if [ "$secs" = "$_OTEL_TS_LAST_SEC" ]; then
+        [ "$_OTEL_TS_SEQ" -lt 999999 ] && _OTEL_TS_SEQ=$(( _OTEL_TS_SEQ + 1 ))
+    else
+        _OTEL_TS_LAST_SEC="$secs"
+        _OTEL_TS_SEQ=0
     fi
-    # python3 fallback (handles macOS)
-    if _otel_cmd_available python3; then
-        python3 -c 'import time; print(int(time.time_ns()), end="")'
-        return
-    fi
-    # perl fallback
-    if _otel_cmd_available perl; then
-        perl -e 'use Time::HiRes qw(time); printf "%d", time()*1e9'
-        return
-    fi
-    # Second-precision last resort
-    printf '%s000000000' "$(date +%s)"
+    _OTEL_NOW_NS=$(( secs * 1000000000 + _OTEL_TS_SEQ * 1000 ))
+}
+
+_otel_ts_detect
+
+_otel_timestamp_ns() {
+    # Printing form (forks when captured with $(...); prefer _otel_now_ns).
+    _otel_now_ns
+    printf '%s' "$_OTEL_NOW_NS"
 }
 
 _otel_gen_trace_id() {
@@ -157,85 +218,194 @@ _otel_gen_span_id() {
     printf '%016x' "$(($(date +%s) ^ $$))"
 }
 
+_otel_hex_to_b64_v() {
+    # Pure-shell hex -> base64 (OTLP JSON wants base64 for bytes fields).
+    # Sets _OTEL_B64. Zero forks.
+    local hex="$1" len i=0 v out="" A='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/'
+    case "$hex" in *[!0-9a-fA-F]*|'') _OTEL_B64="$hex"; return 0 ;; esac
+    len=${#hex}
+    [ $(( len % 2 )) -ne 0 ] && { _OTEL_B64="$hex"; return 0; }
+    while [ $(( i + 6 )) -le "$len" ]; do
+        v=$(( 16#${hex:$i:6} ))
+        out="${out}${A:$(( (v >> 18) & 63 )):1}${A:$(( (v >> 12) & 63 )):1}${A:$(( (v >> 6) & 63 )):1}${A:$(( v & 63 )):1}"
+        i=$(( i + 6 ))
+    done
+    case $(( len - i )) in
+        2) v=$(( 16#${hex:$i:2} << 16 ))
+           out="${out}${A:$(( (v >> 18) & 63 )):1}${A:$(( (v >> 12) & 63 )):1}==" ;;
+        4) v=$(( 16#${hex:$i:4} << 8 ))
+           out="${out}${A:$(( (v >> 18) & 63 )):1}${A:$(( (v >> 12) & 63 )):1}${A:$(( (v >> 6) & 63 )):1}=" ;;
+    esac
+    _OTEL_B64="$out"
+}
+
 _otel_hex_to_b64() {
-    # Convert hex string to base64 (OTLP JSON spec requires base64 for bytes fields)
-    local hex="$1"
-    if _otel_cmd_available xxd; then
-        printf '%s' "$hex" | xxd -r -p | base64 | tr -d '\n'
-        return
+    _otel_hex_to_b64_v "$1"
+    printf '%s' "$_OTEL_B64"
+}
+
+_otel_hash_v() {
+    # 20-hex-digit hash of a string, sets _OTEL_HASH: two independent 32-bit
+    # hashes (djb2 + sdbm) plus the length. Pure shell, no forks.
+    local s="$1" i=0 n h1=5381 h2=0 c code
+    n=${#s}
+    while [ "$i" -lt "$n" ]; do
+        c="${s:$i:1}"
+        printf -v code '%d' "'$c"
+        h1=$(( (h1 * 33 + code) & 4294967295 ))
+        h2=$(( (code + (h2 << 6) + (h2 << 16) - h2) & 4294967295 ))
+        i=$(( i + 1 ))
+    done
+    printf -v _OTEL_HASH '%08x%08x%04x' "$h1" "$h2" "$(( n & 65535 ))"
+}
+
+_otel_metric_id_v() {
+    # Stable ID for a (name, attrs_json) pair, sets _OTEL_MID.
+    _otel_hash_v "${1}${2}"
+    _OTEL_MID="$_OTEL_HASH"
+}
+
+_otel_attrs_prepare() {
+    # key=value args -> _OTEL_ATTRS (JSON) and _OTEL_ATTRS_H (hash of that JSON).
+    # Memoizes the last argument list: a loop emitting many fields for the same
+    # connection/labels pays for the attribute JSON and its hash once.
+    local key="" a
+    for a in "$@"; do key="${key}${a}"$'\001'; done
+    if [ "$key" != "$_OTEL_AMEMO_KEY" ]; then
+        _otel_kv_args_to_attrs_v "$@"
+        _otel_hash_v "$_OTEL_ATTRS"
+        _OTEL_AMEMO_KEY="$key"; _OTEL_AMEMO_JSON="$_OTEL_ATTRS"; _OTEL_AMEMO_H="$_OTEL_HASH"
     fi
-    if _otel_cmd_available python3; then
-        python3 -c "import base64; print(base64.b64encode(bytes.fromhex('${hex}')).decode(), end='')"
-        return
-    fi
-    # Fallback: return hex (some collectors accept hex strings)
-    printf '%s' "$hex"
+    _OTEL_ATTRS="$_OTEL_AMEMO_JSON"
+    _OTEL_ATTRS_H="$_OTEL_AMEMO_H"
 }
 
 _otel_metric_id() {
-    # Stable ID for a unique (name, attrs_json) combination using cksum
-    printf '%s' "${1}${2}" | cksum | awk '{printf "%010d", $1}'
+    _otel_metric_id_v "$1" "$2"
+    printf '%s' "$_OTEL_MID"
 }
 
 # =============================================================================
 # SECTION 2: JSON Utilities
 # =============================================================================
 
-_otel_json_escape() {
-    # Escape a string for safe inclusion as a JSON string value.
-    # The result does NOT include surrounding quotes.
-    local str="$1"
-    if _otel_cmd_available python3; then
-        # python3 produces fully spec-compliant JSON string escaping
-        printf '%s' "$str" | python3 -c \
-            'import sys, json; sys.stdout.write(json.dumps(sys.stdin.read())[1:-1])'
-        return
-    fi
-    # awk-based fallback: handles the most critical characters
-    # Process line-by-line; reconstruct embedded newlines as \n
-    printf '%s' "$str" | awk '
-        { gsub(/\\/, "\\\\")   # backslash must be first
-          gsub(/"/, "\\\"")
-          if (NR > 1) printf "\\n"
-          printf "%s", $0 }' \
-    | sed "s/$(printf '\t')/\\\\t/g; s/$(printf '\r')/\\\\r/g"
+_otel_json_escape_v() {
+    # Escape a string for inclusion in a JSON string (no surrounding quotes).
+    # Sets _OTEL_ESC. Pure shell, no forks.
+    # Fast path: nothing to escape (the overwhelmingly common case).
+    case "$1" in
+        *\"*|*\\*|*[[:cntrl:]]*) ;;
+        *) _OTEL_ESC="$1"; return 0 ;;
+    esac
+    # Slow path: copy the clean prefix, then handle one special char at a time.
+    # Only concatenation is used (not ${var//pat/rep}): its replacement-string
+    # escaping differs between bash 3.2, bash 5.2+ and zsh.
+    local rest="$1" out="" bs='\' dq='"' p1 p2 p3 pre c code h4
+    while [ -n "$rest" ]; do
+        p1="${rest%%\"*}"; p2="${rest%%\\*}"; p3="${rest%%[[:cntrl:]]*}"
+        pre="$p1"
+        [ "${#p2}" -lt "${#pre}" ] && pre="$p2"
+        [ "${#p3}" -lt "${#pre}" ] && pre="$p3"
+        if [ "${#pre}" -eq "${#rest}" ]; then out="${out}${rest}"; break; fi
+        out="${out}${pre}"
+        rest="${rest:${#pre}}"
+        c="${rest:0:1}"
+        rest="${rest:1}"
+        case "$c" in
+            "$dq")      out="${out}${bs}${dq}" ;;
+            "$bs")      out="${out}${bs}${bs}" ;;
+            $'\n')      out="${out}${bs}n" ;;
+            $'\t')      out="${out}${bs}t" ;;
+            $'\r')      out="${out}${bs}r" ;;
+            $'\b')      out="${out}${bs}b" ;;
+            $'\f')      out="${out}${bs}f" ;;
+            *)          printf -v code '%d' "'$c"
+                        if [ "$code" -lt 32 ]; then
+                            printf -v h4 '%04x' "$code"
+                            out="${out}${bs}u${h4}"
+                        else
+                            out="${out}${c}"          # e.g. DEL: legal unescaped in JSON
+                        fi ;;
+        esac
+    done
+    _OTEL_ESC="$out"
 }
 
-_otel_value_type_json() {
-    # Convert a value string to an OTLP AnyValue JSON object.
-    # Auto-detects type: bool → boolValue, integer → intValue,
-    # float → doubleValue, everything else → stringValue
+_otel_json_escape() {
+    _otel_json_escape_v "$1"
+    printf '%s' "$_OTEL_ESC"
+}
+
+_otel_is_int() {
+    local v="${1#-}"
+    case "$v" in ''|*[!0-9]*) return 1 ;; esac
+    return 0
+}
+
+_otel_is_plain_int() {
+    # Integer that is safe in shell arithmetic: no leading zeros (octal), <= 18 digits.
+    local v="${1#-}"
+    case "$v" in ''|*[!0-9]*|0[0-9]*) return 1 ;; esac
+    [ "${#v}" -le 18 ]
+}
+
+_otel_is_float() {
+    # ^-?[0-9]*\.[0-9]+([eE][+-]?[0-9]+)?$   without forking grep
+    local v="${1#-}" m e ip fp
+    case "$v" in
+        *[eE]*) m="${v%%[eE]*}"; e="${v#*[eE]}"; e="${e#[+-]}"
+                case "$e" in ''|*[!0-9]*) return 1 ;; esac ;;
+        *)      m="$v" ;;
+    esac
+    case "$m" in *.*) ;; *) return 1 ;; esac
+    ip="${m%%.*}"; fp="${m#*.}"
+    case "$ip" in *[!0-9]*) return 1 ;; esac
+    case "$fp" in ''|*[!0-9]*) return 1 ;; esac
+    return 0
+}
+
+_otel_value_type_json_v() {
+    # Convert a value string to an OTLP AnyValue JSON object (sets _OTEL_VAL).
+    # Auto-detects type: bool -> boolValue, integer -> intValue,
+    # float -> doubleValue, everything else -> stringValue
     local v="$1"
     case "$v" in
-        true|false)
-            printf '{"boolValue":%s}' "$v"
-            ;;
-        "")
-            printf '{"stringValue":""}'
-            ;;
+        true|false) _OTEL_VAL="{\"boolValue\":${v}}" ;;
+        "")         _OTEL_VAL='{"stringValue":""}' ;;
         *)
-            if printf '%s' "$v" | grep -qE '^-?[0-9]+$'; then
+            if _otel_is_int "$v"; then
                 # 64-bit integers must be quoted in OTLP JSON
-                printf '{"intValue":"%s"}' "$v"
-            elif printf '%s' "$v" | grep -qE '^-?[0-9]*\.[0-9]+([eE][+-]?[0-9]+)?$'; then
-                printf '{"doubleValue":%s}' "$v"
+                _OTEL_VAL="{\"intValue\":\"${v}\"}"
+            elif _otel_is_float "$v"; then
+                _OTEL_VAL="{\"doubleValue\":${v}}"
             else
-                printf '{"stringValue":"%s"}' "$(_otel_json_escape "$v")"
-            fi
-            ;;
+                _otel_json_escape_v "$v"
+                _OTEL_VAL="{\"stringValue\":\"${_OTEL_ESC}\"}"
+            fi ;;
     esac
 }
 
-_otel_attr_json() {
-    # Build a single OTLP attribute: {"key":"...","value":{...}}
-    local key="$1" value="$2"
-    printf '{"key":"%s","value":%s}' "$(_otel_json_escape "$key")" \
-        "$(_otel_value_type_json "$value")"
+_otel_value_type_json() {
+    _otel_value_type_json_v "$1"
+    printf '%s' "$_OTEL_VAL"
 }
 
-_otel_kv_args_to_attrs_json() {
-    # Convert "key=value" arguments to a JSON array of OTLP attribute objects.
-    # Values are type-detected. At most _OTEL_ATTR_COUNT_LIMIT attributes.
+_otel_attr_json_v() {
+    # Build a single OTLP attribute {"key":"...","value":{...}} (sets _OTEL_ATTR)
+    _otel_json_escape_v "$1"
+    local k="$_OTEL_ESC"
+    _otel_value_type_json_v "$2"
+    _OTEL_ATTR="{\"key\":\"${k}\",\"value\":${_OTEL_VAL}}"
+}
+
+_otel_attr_json() {
+    _otel_attr_json_v "$1" "$2"
+    printf '%s' "$_OTEL_ATTR"
+}
+
+_otel_kv_args_to_attrs_v() {
+    # Convert "key=value" arguments to a JSON array of OTLP attributes (sets
+    # _OTEL_ATTRS). Values are type-detected. At most _OTEL_ATTR_COUNT_LIMIT.
     local result="[" first=1 count=0 arg key value
     for arg in "$@"; do
         [ "$count" -ge "$_OTEL_ATTR_COUNT_LIMIT" ] && break
@@ -243,11 +413,17 @@ _otel_kv_args_to_attrs_json() {
         value="${arg#*=}"
         [ -z "$key" ] && continue
         [ "$first" = "1" ] || result="${result},"
-        result="${result}$(_otel_attr_json "$key" "$value")"
+        _otel_attr_json_v "$key" "$value"
+        result="${result}${_OTEL_ATTR}"
         first=0
-        count=$((count + 1))
+        count=$(( count + 1 ))
     done
-    printf '%s]' "$result"
+    _OTEL_ATTRS="${result}]"
+}
+
+_otel_kv_args_to_attrs_json() {
+    _otel_kv_args_to_attrs_v "$@"
+    printf '%s' "$_OTEL_ATTRS"
 }
 
 # =============================================================================
@@ -454,70 +630,62 @@ _otel_do_export() {
 # SECTION 5: Log API
 # =============================================================================
 
-_otel_severity_number() {
-    # Map severity text to OTel SeverityNumber (canonical values).
-    case "$(_otel_lowercase "$1")" in
-        trace|trace1) printf '1' ;;
-        trace2)       printf '2' ;;
-        trace3)       printf '3' ;;
-        trace4)       printf '4' ;;
-        debug|debug1) printf '5' ;;
-        debug2)       printf '6' ;;
-        debug3)       printf '7' ;;
-        debug4)       printf '8' ;;
-        info|info1)   printf '9' ;;
-        info2)        printf '10' ;;
-        info3)        printf '11' ;;
-        info4)        printf '12' ;;
-        warn|warning|warn1) printf '13' ;;
-        warn2)        printf '14' ;;
-        warn3)        printf '15' ;;
-        warn4)        printf '16' ;;
-        error|error1) printf '17' ;;
-        error2)       printf '18' ;;
-        error3)       printf '19' ;;
-        error4)       printf '20' ;;
-        fatal|fatal1) printf '21' ;;
-        fatal2)       printf '22' ;;
-        fatal3)       printf '23' ;;
-        fatal4)       printf '24' ;;
-        *)            printf '0'  ;;
+_otel_severity_number_v() {
+    # Map severity text to OTel SeverityNumber (sets _OTEL_SEVNUM). No forks.
+    # Accepts trace/debug/info/warn/error/fatal in any case, with optional 1-4
+    # suffix, plus "warning". Unknown text maps to 0 (UNSPECIFIED).
+    local s="$1" base d=1 off=0 hasd=0
+    case "$s" in
+        *[1-4]) d="${s#"${s%?}"}"; base="${s%?}"; hasd=1 ;;
+        *)      base="$s" ;;
     esac
+    case "$base" in
+        [Tt][Rr][Aa][Cc][Ee])                  off=1 ;;
+        [Dd][Ee][Bb][Uu][Gg])                  off=5 ;;
+        [Ii][Nn][Ff][Oo])                      off=9 ;;
+        [Ww][Aa][Rr][Nn])                      off=13 ;;
+        [Ww][Aa][Rr][Nn][Ii][Nn][Gg])          [ "$hasd" = 0 ] && off=13 ;;
+        [Ee][Rr][Rr][Oo][Rr])                  off=17 ;;
+        [Ff][Aa][Tt][Aa][Ll])                  off=21 ;;
+    esac
+    if [ "$off" = 0 ]; then _OTEL_SEVNUM=0; else _OTEL_SEVNUM=$(( off + d - 1 )); fi
 }
 
-_otel_log_record_json() {
-    # Build a single OTLP log record JSON object.
+_otel_severity_number() {
+    _otel_severity_number_v "$1"
+    printf '%s' "$_OTEL_SEVNUM"
+}
+
+_otel_log_record_v() {
+    # Build a single OTLP log record JSON object into _OTEL_REC (no forks).
     # Args: severity_text message [key=value ...]
     local severity_text="$1" message="$2"
     shift 2
 
-    local ts obsv_ts severity_num attrs_json
-    ts=$(_otel_timestamp_ns)
-    obsv_ts="$ts"
-    severity_num=$(_otel_severity_number "$severity_text")
-    attrs_json=$(_otel_kv_args_to_attrs_json "$@")
+    _otel_now_ns
+    local ts="$_OTEL_NOW_NS" sevnum sevtxt body attrs
+    _otel_severity_number_v "$severity_text"; sevnum="$_OTEL_SEVNUM"
+    _otel_json_escape_v "$severity_text";     sevtxt="$_OTEL_ESC"
+    _otel_json_escape_v "$message";           body="$_OTEL_ESC"
+    _otel_kv_args_to_attrs_v "$@";            attrs="$_OTEL_ATTRS"
 
-    local body_json
-    body_json=$(printf '{"stringValue":"%s"}' "$(_otel_json_escape "$message")")
-
-    local record
-    record=$(printf \
-        '{"timeUnixNano":"%s","observedTimeUnixNano":"%s","severityNumber":%s,"severityText":"%s","body":%s,"attributes":%s,"droppedAttributesCount":0' \
-        "$ts" "$obsv_ts" "$severity_num" \
-        "$(_otel_json_escape "$severity_text")" \
-        "$body_json" "$attrs_json")
+    printf -v _OTEL_REC \
+        '{"timeUnixNano":"%s","observedTimeUnixNano":"%s","severityNumber":%s,"severityText":"%s","body":{"stringValue":"%s"},"attributes":%s,"droppedAttributesCount":0' \
+        "$ts" "$ts" "$sevnum" "$sevtxt" "$body" "$attrs"
 
     # Inject trace/span context if an active span exists
     if [ -n "$_OTEL_TRACE_ID" ] && [ -n "$_OTEL_SPAN_ID" ]; then
         local trace_b64 span_b64
-        trace_b64=$(_otel_hex_to_b64 "$_OTEL_TRACE_ID")
-        span_b64=$(_otel_hex_to_b64 "$_OTEL_SPAN_ID")
-        local flags_dec
-        flags_dec=$((16#${_OTEL_TRACE_FLAGS}))
-        record="${record},\"traceId\":\"${trace_b64}\",\"spanId\":\"${span_b64}\",\"flags\":${flags_dec}"
+        _otel_hex_to_b64_v "$_OTEL_TRACE_ID"; trace_b64="$_OTEL_B64"
+        _otel_hex_to_b64_v "$_OTEL_SPAN_ID";  span_b64="$_OTEL_B64"
+        _OTEL_REC="${_OTEL_REC},\"traceId\":\"${trace_b64}\",\"spanId\":\"${span_b64}\",\"flags\":$(( 16#${_OTEL_TRACE_FLAGS} ))"
     fi
+    _OTEL_REC="${_OTEL_REC}}"
+}
 
-    printf '%s}' "$record"
+_otel_log_record_json() {
+    _otel_log_record_v "$@"
+    printf '%s' "$_OTEL_REC"
 }
 
 _otel_spool_count() {
@@ -577,15 +745,16 @@ otel_log() {
         # Batch mode: queue the record; the background batch processor exports
         # when OTEL_BLRP_MAX_EXPORT_BATCH_SIZE records are queued or
         # OTEL_BLRP_SCHEDULE_DELAY has elapsed, whichever comes first.
-        local record
-        record=$(_otel_log_record_json "$severity" "$message" "$@")
-        _otel_spool_enqueue "$record"
+        _otel_log_record_v "$severity" "$message" "$@"
+        _otel_spool_enqueue "$_OTEL_REC"
     else
         # Sync mode: build single-record payload and export immediately
-        local record payload
-        record=$(_otel_log_record_json "$severity" "$message" "$@")
-        payload=$(printf '{"resourceLogs":[{"resource":%s,"scopeLogs":[{"scope":%s,"logRecords":[%s]}]}]}' \
-            "$(_otel_resource_json)" "$(_otel_scope_json)" "$record")
+        local payload sn sv
+        _otel_log_record_v "$severity" "$message" "$@"
+        _otel_json_escape_v "$_OTEL_SCOPE_NAME";    sn="$_OTEL_ESC"
+        _otel_json_escape_v "$_OTEL_SCOPE_VERSION"; sv="$_OTEL_ESC"
+        printf -v payload '{"resourceLogs":[{"resource":{"attributes":%s,"droppedAttributesCount":0},"scopeLogs":[{"scope":{"name":"%s","version":"%s"},"logRecords":[%s]}]}]}' \
+            "$_OTEL_RESOURCE_ATTRS_JSON" "$sn" "$sv" "$_OTEL_REC"
         _otel_do_export "logs" "$payload"
     fi
 }
@@ -716,7 +885,7 @@ otel_span_start() {
     local kind_num
     kind_num=$(_otel_span_kind_num "$kind")
     local start_ns
-    start_ns=$(_otel_timestamp_ns)
+    _otel_now_ns; start_ns="$_OTEL_NOW_NS"
 
     # Write span state file
     local file
@@ -754,7 +923,7 @@ otel_span_end() {
     [ -f "$file" ] || { _otel_warn "otel_span_end: unknown span ${span_id}"; return 1; }
 
     local end_ns
-    end_ns=$(_otel_timestamp_ns)
+    _otel_now_ns; end_ns="$_OTEL_NOW_NS"
     _otel_span_set "$span_id" "END_NS" "$end_ns"
 
     # Map status text to OTel StatusCode number (UNSET=0, OK=1, ERROR=2)
@@ -825,7 +994,7 @@ otel_span_add_event() {
     [ -f "$file" ] || { _otel_warn "otel_span_add_event: unknown span ${span_id}"; return 1; }
 
     local ts attrs_json event_json
-    ts=$(_otel_timestamp_ns)
+    _otel_now_ns; ts="$_OTEL_NOW_NS"
     attrs_json=$(_otel_kv_args_to_attrs_json "$@")
     event_json=$(printf '{"timeUnixNano":"%s","name":"%s","attributes":%s,"droppedAttributesCount":0}' \
         "$ts" "$(_otel_json_escape "$event_name")" "$attrs_json")
@@ -864,32 +1033,47 @@ otel_span_set_status() {
 _otel_metrics_dir() { printf '%s/metrics' "$_OTEL_TMPDIR"; }
 
 _otel_metric_read_field() {
-    # Read a named field from a metric accumulator file.
-    grep "^${2}=" "$1" 2>/dev/null | head -1 | sed "s/^${2}=//"
+    # Read a named field from a metric accumulator file (builtins only).
+    local line
+    [ -f "$1" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            "${2}="*) printf '%s\n' "${line#"${2}="}"; return 0 ;;
+        esac
+    done < "$1"
 }
 
 _otel_metric_write_field() {
-    # Update or append a named field in a metric accumulator file.
-    local file="$1" field="$2" value="$3"
-    if grep -q "^${field}=" "$file" 2>/dev/null; then
-        local tmp="${file}.t_$$"
-        awk -v k="$field" -v v="$value" \
-            'substr($0,1,length(k)+1)==k"=" {print k"="v; next} {print}' \
-            "$file" > "$tmp" && mv "$tmp" "$file"
-    else
-        printf '%s=%s\n' "$field" "$value" >> "$file"
+    # Update or append a named field in a metric accumulator file (builtins only).
+    local file="$1" field="$2" value="$3" line out="" found=0 nl=$'\n'
+    if [ -f "$file" ]; then
+        while IFS= read -r line || [ -n "$line" ]; do
+            case "$line" in
+                "${field}="*) out="${out}${field}=${value}${nl}"; found=1 ;;
+                *)            out="${out}${line}${nl}" ;;
+            esac
+        done < "$file"
     fi
+    [ "$found" = 1 ] || out="${out}${field}=${value}${nl}"
+    printf '%s' "$out" > "$file"
 }
 
-_otel_counter_file() {
-    printf '%s/c_%s' "$(_otel_metrics_dir)" "$(_otel_metric_id "$1" "$2")"
+# Sets _OTEL_MFILE to the accumulator path for (kind c|g|h, name, attrs_json). No forks.
+_otel_metric_file_v() {
+    # $4 (optional): precomputed hash of $3, from _otel_attrs_prepare
+    local ah="${4:-}"
+    _otel_hash_v "$2"
+    if [ -z "$ah" ]; then
+        local nh="$_OTEL_HASH"
+        _otel_hash_v "$3"; ah="$_OTEL_HASH"
+        _OTEL_MFILE="${_OTEL_TMPDIR}/metrics/${1}_${nh}${ah}"
+    else
+        _OTEL_MFILE="${_OTEL_TMPDIR}/metrics/${1}_${_OTEL_HASH}${ah}"
+    fi
 }
-_otel_gauge_file() {
-    printf '%s/g_%s' "$(_otel_metrics_dir)" "$(_otel_metric_id "$1" "$2")"
-}
-_otel_histogram_file() {
-    printf '%s/h_%s' "$(_otel_metrics_dir)" "$(_otel_metric_id "$1" "$2")"
-}
+_otel_counter_file()   { _otel_metric_file_v c "$1" "$2"; printf '%s' "$_OTEL_MFILE"; }
+_otel_gauge_file()     { _otel_metric_file_v g "$1" "$2"; printf '%s' "$_OTEL_MFILE"; }
+_otel_histogram_file() { _otel_metric_file_v h "$1" "$2"; printf '%s' "$_OTEL_MFILE"; }
 
 otel_counter_add() {
     # Add a value to a monotonic counter.
@@ -900,29 +1084,26 @@ otel_counter_add() {
     local name="$1" value="$2" unit="${3:-1}"
     shift 3 2>/dev/null || shift $#
 
-    local attrs_json
-    attrs_json=$(_otel_kv_args_to_attrs_json "$@")
-    local file
-    file=$(_otel_counter_file "$name" "$attrs_json")
-    local now
-    now=$(_otel_timestamp_ns)
+    _otel_attrs_prepare "$@"
+    local attrs_json="$_OTEL_ATTRS"
+    _otel_metric_file_v c "$name" "$attrs_json" "$_OTEL_ATTRS_H"
+    local file="$_OTEL_MFILE"
 
     if [ ! -f "$file" ]; then
-        {
-            printf 'NAME=%s\n' "$name"
-            printf 'UNIT=%s\n' "$unit"
-            printf 'DESC=\n'
-            printf 'START_NS=%s\n' "$now"
-            printf 'VALUE=0\n'
-            printf 'ATTRS=%s\n' "$attrs_json"
-        } > "$file"
+        _otel_now_ns
+        printf 'NAME=%s\nUNIT=%s\nDESC=\nSTART_NS=%s\nVALUE=0\nATTRS=%s\n' \
+            "$name" "$unit" "$_OTEL_NOW_NS" "$attrs_json" > "$file"
     fi
 
-    # Accumulate value using awk for float support
-    local current
+    local current new_val
     current=$(_otel_metric_read_field "$file" "VALUE")
-    local new_val
-    new_val=$(awk -v a="${current:-0}" -v b="$value" 'BEGIN{printf "%.17g", a+b}')
+    current="${current:-0}"
+    if _otel_is_plain_int "$current" && _otel_is_plain_int "$value"; then
+        new_val=$(( current + value ))            # integers: no fork
+    else
+        # floats: awk
+        new_val=$(awk -v a="$current" -v b="$value" 'BEGIN{printf "%.17g", a+b}')
+    fi
     _otel_metric_write_field "$file" "VALUE" "$new_val"
 }
 
@@ -935,24 +1116,51 @@ otel_gauge_set() {
     local name="$1" value="$2" unit="${3:-1}"
     shift 3 2>/dev/null || shift $#
 
-    local attrs_json
-    attrs_json=$(_otel_kv_args_to_attrs_json "$@")
-    local file
-    file=$(_otel_gauge_file "$name" "$attrs_json")
-    local now
-    now=$(_otel_timestamp_ns)
+    _otel_attrs_prepare "$@"
+    _otel_metric_file_v g "$name" "$_OTEL_ATTRS" "$_OTEL_ATTRS_H"
+    _otel_now_ns
 
-    if [ ! -f "$file" ]; then
-        {
-            printf 'NAME=%s\n' "$name"
-            printf 'UNIT=%s\n' "$unit"
-            printf 'DESC=\n'
-            printf 'ATTRS=%s\n' "$attrs_json"
-        } > "$file"
-    fi
+    # One write of the whole (small, fixed-schema) state file; no read-modify-write.
+    printf 'NAME=%s\nUNIT=%s\nDESC=\nATTRS=%s\nVALUE=%s\nTIME_NS=%s\n' \
+        "$name" "$unit" "$_OTEL_ATTRS" "$value" "$_OTEL_NOW_NS" > "$_OTEL_MFILE"
+}
 
-    _otel_metric_write_field "$file" "VALUE" "$value"
-    _otel_metric_write_field "$file" "TIME_NS" "$now"
+otel_gauge_set_many() {
+    # Record many gauge data points in one call. Reads stdin, one point per line,
+    # TAB-separated:   name <TAB> value <TAB> unit <TAB> key=value <TAB> key=value ...
+    # Blank lines and lines starting with # are skipped. All points share one
+    # timestamp (one clock read), and consecutive points with the same attributes
+    # reuse the attribute JSON and hash.
+    #   printf '%s\t%s\t%s\t%s\n' tcp.rtt 12 ms "peer=10.0.0.1:80" tcp.cwnd 10 1 "peer=10.0.0.1:80" \
+    #     | otel_gauge_set_many
+    # Prints nothing; returns 0. Malformed lines are skipped with a warning.
+    [ "$_OTEL_SDK_DISABLED" = "1" ] && { cat >/dev/null; return 0; }
+    [ "$_OTEL_INITIALIZED" = "0" ] && otel_init
+
+    local line rest f name value unit tab=$'\t'
+    _otel_now_ns
+    local now="$_OTEL_NOW_NS"
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in ''|'#'*) continue ;; esac
+        set --
+        rest="$line"
+        while :; do
+            case "$rest" in
+                *"$tab"*) f="${rest%%"$tab"*}"; rest="${rest#*"$tab"}"; set -- "$@" "$f" ;;
+                *)        set -- "$@" "$rest"; break ;;
+            esac
+        done
+        if [ "$#" -lt 2 ] || [ -z "$1" ]; then
+            _otel_warn "otel_gauge_set_many: skipping malformed line: ${line}"
+            continue
+        fi
+        name="$1"; value="$2"; unit="${3:-1}"
+        if [ "$#" -ge 3 ]; then shift 3; else shift "$#"; fi
+        _otel_attrs_prepare "$@"
+        _otel_metric_file_v g "$name" "$_OTEL_ATTRS" "$_OTEL_ATTRS_H"
+        printf 'NAME=%s\nUNIT=%s\nDESC=\nATTRS=%s\nVALUE=%s\nTIME_NS=%s\n' \
+            "$name" "$unit" "$_OTEL_ATTRS" "$value" "$now" > "$_OTEL_MFILE"
+    done
 }
 
 otel_histogram_record() {
@@ -964,12 +1172,12 @@ otel_histogram_record() {
     local name="$1" value="$2" unit="${3:-1}"
     shift 3 2>/dev/null || shift $#
 
-    local attrs_json
-    attrs_json=$(_otel_kv_args_to_attrs_json "$@")
-    local file
-    file=$(_otel_histogram_file "$name" "$attrs_json")
+    _otel_attrs_prepare "$@"
+    local attrs_json="$_OTEL_ATTRS"
+    _otel_metric_file_v h "$name" "$attrs_json" "$_OTEL_ATTRS_H"
+    local file="$_OTEL_MFILE"
     local now
-    now=$(_otel_timestamp_ns)
+    _otel_now_ns; now="$_OTEL_NOW_NS"
 
     if [ ! -f "$file" ]; then
         # Initialize: count=0, sum=0, min=+inf sentinel, max=-inf sentinel, all bucket counts=0
@@ -1032,142 +1240,175 @@ otel_histogram_record() {
     _otel_metric_write_field "$file" "TIME_NS" "$now"
 }
 
-_otel_counter_to_json() {
-    # Build OTLP Metric JSON for a counter accumulator file.
-    local file="$1"
-    local name unit desc start_ns value attrs
-    name=$(_otel_metric_read_field "$file" "NAME")
-    unit=$(_otel_metric_read_field "$file" "UNIT")
-    desc=$(_otel_metric_read_field "$file" "DESC")
-    start_ns=$(_otel_metric_read_field "$file" "START_NS")
-    value=$(_otel_metric_read_field "$file" "VALUE")
-    attrs=$(_otel_metric_read_field "$file" "ATTRS")
-    local now
-    now=$(_otel_timestamp_ns)
-
-    # Determine if value is integer or float
-    local value_field
-    if printf '%s' "$value" | grep -qE '^-?[0-9]+$'; then
-        value_field="\"asInt\":\"${value}\""
-    else
-        value_field="\"asDouble\":${value}"
-    fi
-
-    printf '{"name":"%s","description":"%s","unit":"%s","sum":{"dataPoints":[{"attributes":%s,"startTimeUnixNano":"%s","timeUnixNano":"%s",%s}],"aggregationTemporality":2,"isMonotonic":true}}' \
-        "$(_otel_json_escape "$name")" \
-        "$(_otel_json_escape "$desc")" \
-        "$(_otel_json_escape "$unit")" \
-        "${attrs:-[]}" "$start_ns" "$now" "$value_field"
+_otel_metric_load() {
+    # Read a whole metric state file in ONE pass (no subshells) into _M_* variables.
+    local line
+    _M_NAME="" _M_UNIT="" _M_DESC="" _M_START_NS="" _M_VALUE="" _M_ATTRS="" _M_TIME_NS=""
+    _M_COUNT="" _M_SUM="" _M_MIN="" _M_MAX="" _M_BOUNDS="" _M_BUCKETS=""
+    [ -f "$1" ] || return 1
+    while IFS= read -r line || [ -n "$line" ]; do
+        case "$line" in
+            NAME=*)          _M_NAME="${line#NAME=}" ;;
+            UNIT=*)          _M_UNIT="${line#UNIT=}" ;;
+            DESC=*)          _M_DESC="${line#DESC=}" ;;
+            START_NS=*)      _M_START_NS="${line#START_NS=}" ;;
+            VALUE=*)         _M_VALUE="${line#VALUE=}" ;;
+            ATTRS=*)         _M_ATTRS="${line#ATTRS=}" ;;
+            TIME_NS=*)       _M_TIME_NS="${line#TIME_NS=}" ;;
+            COUNT=*)         _M_COUNT="${line#COUNT=}" ;;
+            SUM=*)           _M_SUM="${line#SUM=}" ;;
+            MIN=*)           _M_MIN="${line#MIN=}" ;;
+            MAX=*)           _M_MAX="${line#MAX=}" ;;
+            BOUNDS=*)        _M_BOUNDS="${line#BOUNDS=}" ;;
+            BUCKET_COUNTS=*) _M_BUCKETS="${line#BUCKET_COUNTS=}" ;;
+        esac
+    done < "$1"
 }
 
-_otel_gauge_to_json() {
-    local file="$1"
-    local name unit desc value attrs time_ns
-    name=$(_otel_metric_read_field "$file" "NAME")
-    unit=$(_otel_metric_read_field "$file" "UNIT")
-    desc=$(_otel_metric_read_field "$file" "DESC")
-    value=$(_otel_metric_read_field "$file" "VALUE")
-    attrs=$(_otel_metric_read_field "$file" "ATTRS")
-    time_ns=$(_otel_metric_read_field "$file" "TIME_NS")
-
-    local value_field
-    if printf '%s' "$value" | grep -qE '^-?[0-9]+$'; then
-        value_field="\"asInt\":\"${value}\""
-    else
-        value_field="\"asDouble\":${value}"
-    fi
-
-    printf '{"name":"%s","description":"%s","unit":"%s","gauge":{"dataPoints":[{"attributes":%s,"timeUnixNano":"%s",%s}]}}' \
-        "$(_otel_json_escape "$name")" \
-        "$(_otel_json_escape "$desc")" \
-        "$(_otel_json_escape "$unit")" \
-        "${attrs:-[]}" "${time_ns:-0}" "$value_field"
+_otel_is_json_number() {
+    # JSON-valid number for asInt/asDouble: int, decimal, or exponent form.
+    local v="${1#-}" m
+    _otel_is_int "$1" && return 0
+    _otel_is_float "$1" && return 0
+    case "$v" in
+        *[eE]*) m="${v%%[eE]*}"
+                case "$m" in ''|*[!0-9]*) return 1 ;; esac
+                local e="${v#*[eE]}"; e="${e#[+-]}"
+                case "$e" in ''|*[!0-9]*) return 1 ;; esac
+                return 0 ;;
+    esac
+    return 1
 }
 
-_otel_histogram_to_json() {
-    local file="$1"
-    local name unit desc start_ns count sum minv maxv bounds bucket_counts attrs time_ns
-    name=$(_otel_metric_read_field "$file" "NAME")
-    unit=$(_otel_metric_read_field "$file" "UNIT")
-    desc=$(_otel_metric_read_field "$file" "DESC")
-    start_ns=$(_otel_metric_read_field "$file" "START_NS")
-    count=$(_otel_metric_read_field "$file" "COUNT")
-    sum=$(_otel_metric_read_field "$file" "SUM")
-    minv=$(_otel_metric_read_field "$file" "MIN")
-    maxv=$(_otel_metric_read_field "$file" "MAX")
-    bounds=$(_otel_metric_read_field "$file" "BOUNDS")
-    bucket_counts=$(_otel_metric_read_field "$file" "BUCKET_COUNTS")
-    attrs=$(_otel_metric_read_field "$file" "ATTRS")
-    time_ns=$(_otel_metric_read_field "$file" "TIME_NS")
+_otel_metric_head_v() {
+    # Escaped name/description/unit of the loaded metric -> _MH_NAME/_MH_DESC/_MH_UNIT
+    _otel_json_escape_v "$_M_NAME"; _MH_NAME="$_OTEL_ESC"
+    _otel_json_escape_v "$_M_DESC"; _MH_DESC="$_OTEL_ESC"
+    _otel_json_escape_v "$_M_UNIT"; _MH_UNIT="$_OTEL_ESC"
+}
 
-    # Convert space-separated bounds to JSON array
-    local bounds_json bucket_counts_json
-    bounds_json=$(printf '%s' "$bounds" | awk '{
-        printf "["
-        for(i=1;i<=NF;i++){if(i>1)printf ","; printf "%s",$i}
-        printf "]"}')
-    bucket_counts_json=$(printf '%s' "$bucket_counts" | awk '{
-        printf "["
-        for(i=1;i<=NF;i++){if(i>1)printf ","; printf "\"%s\"",$i}
-        printf "]"}')
+_otel_number_field_v() {
+    # "asInt":"5" or "asDouble":1.5 for a numeric string; returns 1 if not a number.
+    if _otel_is_int "$1"; then _OTEL_NF="\"asInt\":\"${1}\""
+    elif _otel_is_json_number "$1"; then _OTEL_NF="\"asDouble\":${1}"
+    else return 1; fi
+}
 
-    local minmax_fields=""
-    [ -n "$minv" ] && minmax_fields="${minmax_fields},\"min\":${minv}"
-    [ -n "$maxv" ] && minmax_fields="${minmax_fields},\"max\":${maxv}"
+_otel_counter_json_v() {
+    # Needs _otel_metric_load first. Sets _OTEL_MJ.
+    _otel_number_field_v "$_M_VALUE" || return 1
+    _otel_now_ns
+    _otel_metric_head_v
+    printf -v _OTEL_MJ '{"name":"%s","description":"%s","unit":"%s","sum":{"dataPoints":[{"attributes":%s,"startTimeUnixNano":"%s","timeUnixNano":"%s",%s}],"aggregationTemporality":2,"isMonotonic":true}}' \
+        "$_MH_NAME" "$_MH_DESC" "$_MH_UNIT" "${_M_ATTRS:-[]}" "$_M_START_NS" "$_OTEL_NOW_NS" "$_OTEL_NF"
+}
 
-    printf '{"name":"%s","description":"%s","unit":"%s","histogram":{"dataPoints":[{"attributes":%s,"startTimeUnixNano":"%s","timeUnixNano":"%s","count":"%s","sum":%s%s,"explicitBounds":%s,"bucketCounts":%s}],"aggregationTemporality":2}}' \
-        "$(_otel_json_escape "$name")" \
-        "$(_otel_json_escape "$desc")" \
-        "$(_otel_json_escape "$unit")" \
-        "${attrs:-[]}" "${start_ns:-0}" "${time_ns:-0}" \
-        "${count:-0}" "${sum:-0}" \
-        "$minmax_fields" \
-        "$bounds_json" "$bucket_counts_json"
+_otel_gauge_json_v() {
+    # Needs _otel_metric_load first. Fails (returns 1) for a file caught mid-write
+    # or holding a non-numeric value; the caller skips it.
+    [ -n "$_M_VALUE" ] || return 1
+    _otel_number_field_v "$_M_VALUE" || return 1
+    _otel_metric_head_v
+    printf -v _OTEL_MJ '{"name":"%s","description":"%s","unit":"%s","gauge":{"dataPoints":[{"attributes":%s,"timeUnixNano":"%s",%s}]}}' \
+        "$_MH_NAME" "$_MH_DESC" "$_MH_UNIT" "${_M_ATTRS:-[]}" "${_M_TIME_NS:-0}" "$_OTEL_NF"
+}
+
+_otel_words_json_v() {
+    # "a b c" -> [a,b,c]  (or ["a","b","c"] when $2 = quote). Pure shell.
+    local rest="$1" q="${2:-}" out="" w
+    while [ -n "$rest" ]; do
+        case "$rest" in
+            *' '*) w="${rest%% *}"; rest="${rest#* }" ;;
+            *)     w="$rest"; rest="" ;;
+        esac
+        [ -z "$w" ] && continue
+        [ -n "$out" ] && out="${out},"
+        if [ -n "$q" ]; then out="${out}\"${w}\""; else out="${out}${w}"; fi
+    done
+    _OTEL_WJ="[${out}]"
+}
+
+_otel_histogram_json_v() {
+    # Needs _otel_metric_load first. Sets _OTEL_MJ.
+    _otel_metric_head_v
+    local bounds_json bucket_json minmax=""
+    _otel_words_json_v "$_M_BOUNDS";        bounds_json="$_OTEL_WJ"
+    _otel_words_json_v "$_M_BUCKETS" quote; bucket_json="$_OTEL_WJ"
+    [ -n "$_M_MIN" ] && minmax="${minmax},\"min\":${_M_MIN}"
+    [ -n "$_M_MAX" ] && minmax="${minmax},\"max\":${_M_MAX}"
+    printf -v _OTEL_MJ '{"name":"%s","description":"%s","unit":"%s","histogram":{"dataPoints":[{"attributes":%s,"startTimeUnixNano":"%s","timeUnixNano":"%s","count":"%s","sum":%s%s,"explicitBounds":%s,"bucketCounts":%s}],"aggregationTemporality":2}}' \
+        "$_MH_NAME" "$_MH_DESC" "$_MH_UNIT" "${_M_ATTRS:-[]}" "${_M_START_NS:-0}" "${_M_TIME_NS:-0}" \
+        "${_M_COUNT:-0}" "${_M_SUM:-0}" "$minmax" "$bounds_json" "$bucket_json"
+}
+
+# Printing wrappers (one subshell each; the flush path uses the _v forms above).
+_otel_counter_to_json()   { _otel_metric_load "$1" && _otel_counter_json_v   && printf '%s' "$_OTEL_MJ"; }
+_otel_gauge_to_json()     { _otel_metric_load "$1" && _otel_gauge_json_v     && printf '%s' "$_OTEL_MJ"; }
+_otel_histogram_to_json() { _otel_metric_load "$1" && _otel_histogram_json_v && printf '%s' "$_OTEL_MJ"; }
+
+_otel_metrics_export_chunk() {
+    # Export a comma-joined list of metric JSON objects as one OTLP request.
+    local payload sn sv
+    _otel_json_escape_v "$_OTEL_SCOPE_NAME";    sn="$_OTEL_ESC"
+    _otel_json_escape_v "$_OTEL_SCOPE_VERSION"; sv="$_OTEL_ESC"
+    printf -v payload '{"resourceMetrics":[{"resource":{"attributes":%s,"droppedAttributesCount":0},"scopeMetrics":[{"scope":{"name":"%s","version":"%s"},"metrics":[%s]}]}]}' \
+        "$_OTEL_RESOURCE_ATTRS_JSON" "$sn" "$sv" "$1"
+    _otel_do_export "metrics" "$payload"
 }
 
 _otel_metrics_flush() {
-    # Export all accumulated metrics and reset counters and histograms.
-    # NOTE: find (not a bare glob) so zsh doesn't abort on an unmatched c_*/g_*/h_*.
-    local mdir
-    mdir=$(_otel_metrics_dir)
+    # Export accumulated metrics in chunks of at most _OTEL_METRICS_MAX_BATCH series.
+    #  - counters/histograms are cumulative and exported every time;
+    #  - gauges are exported only if updated since the last flush (they are moved
+    #    out of the live directory first, so a concurrent update is never lost),
+    #    unless OTEL_SHELL_GAUGE_KEEP=true.
+    # find (not a bare glob) so zsh doesn't abort on an unmatched pattern.
+    local mdir="${_OTEL_TMPDIR}/metrics"
     [ -d "$mdir" ] || return 0
+    local lock="${_OTEL_TMPDIR}/metrics_flush.lock"
+    mkdir "$lock" 2>/dev/null || return 0
 
-    local metrics_json="" first=1 f
+    local gdir="${_OTEL_TMPDIR}/gtake_$$"
+    mkdir -p "$gdir"
+    if [ "$_OTEL_GAUGE_KEEP" = "1" ]; then
+        find "$mdir" -maxdepth 1 -type f -name 'g_*' 2>/dev/null | \
+            xargs sh -c 'd="$1"; shift; [ $# -gt 0 ] && cp "$@" "$d"/' sh "$gdir"
+    else
+        find "$mdir" -maxdepth 1 -type f -name 'g_*' 2>/dev/null | \
+            xargs sh -c 'd="$1"; shift; [ $# -gt 0 ] && mv "$@" "$d"/' sh "$gdir"
+    fi
 
-    for f in $(find "$mdir" -name 'c_*' 2>/dev/null); do
-        [ -f "$f" ] || continue
-        local mj
-        mj=$(_otel_counter_to_json "$f")
-        [ "$first" = "1" ] || metrics_json="${metrics_json},"
-        metrics_json="${metrics_json}${mj}"
-        first=0
+    # Series JSON is appended to a chunk FILE (printf >> is O(1)); building it with
+    # chunk="${chunk}${piece}" is quadratic and costs seconds for hundreds of series.
+    local cfile="${_OTEL_TMPDIR}/mchunk_$$" n=0 f rc=0 d chunk
+    : > "$cfile"
+    for d in "$gdir" "$mdir"; do
+        local pat='g_*'; [ "$d" = "$mdir" ] && pat='[ch]_*'
+        for f in $(find "$d" -maxdepth 1 -type f -name "$pat" 2>/dev/null); do
+            _otel_metric_load "$f" || continue
+            case "${f##*/}" in
+                g_*) _otel_gauge_json_v     || continue ;;
+                c_*) _otel_counter_json_v   || continue ;;
+                h_*) _otel_histogram_json_v ;;
+            esac
+            if [ "$n" -eq 0 ]; then printf '%s' "$_OTEL_MJ" >> "$cfile"; else printf ',%s' "$_OTEL_MJ" >> "$cfile"; fi
+            n=$(( n + 1 ))
+            if [ "$n" -ge "$_OTEL_METRICS_MAX_BATCH" ]; then
+                chunk=$(cat "$cfile")
+                _otel_metrics_export_chunk "$chunk" || rc=1
+                : > "$cfile"; n=0
+            fi
+        done
     done
+    if [ "$n" -gt 0 ]; then
+        chunk=$(cat "$cfile")
+        _otel_metrics_export_chunk "$chunk" || rc=1
+    fi
+    rm -f "$cfile"
 
-    for f in $(find "$mdir" -name 'g_*' 2>/dev/null); do
-        [ -f "$f" ] || continue
-        local mj
-        mj=$(_otel_gauge_to_json "$f")
-        [ "$first" = "1" ] || metrics_json="${metrics_json},"
-        metrics_json="${metrics_json}${mj}"
-        first=0
-    done
-
-    for f in $(find "$mdir" -name 'h_*' 2>/dev/null); do
-        [ -f "$f" ] || continue
-        local mj
-        mj=$(_otel_histogram_to_json "$f")
-        [ "$first" = "1" ] || metrics_json="${metrics_json},"
-        metrics_json="${metrics_json}${mj}"
-        first=0
-    done
-
-    [ -z "$metrics_json" ] && return 0
-
-    local payload
-    payload=$(printf '{"resourceMetrics":[{"resource":%s,"scopeMetrics":[{"scope":%s,"metrics":[%s]}]}]}' \
-        "$(_otel_resource_json)" "$(_otel_scope_json)" "$metrics_json")
-
-    _otel_do_export "metrics" "$payload"
+    rm -rf "$gdir"
+    rmdir "$lock" 2>/dev/null
+    return $rc
 }
 
 # =============================================================================
@@ -1243,7 +1484,7 @@ _otel_shutdown() {
         wait "$_OTEL_BG_PID" 2>/dev/null || true
         _OTEL_BG_PID=""
         # Daemon may have been killed mid-flush; its lock (and unsent files) remain
-        rm -rf "${_OTEL_TMPDIR}/flush.lock"
+        rm -rf "${_OTEL_TMPDIR}/flush.lock" "${_OTEL_TMPDIR}/metrics_flush.lock"
     fi
 
     # Warn about unclosed spans
@@ -1276,17 +1517,18 @@ _otel_start_background_flush() {
     fi
     (
         trap - EXIT SIGTERM SIGINT 2>/dev/null
-        elapsed=0
+        elapsed=0; melapsed=0
         while :; do
             sleep 1
             if ! kill -0 "$parent" 2>/dev/null; then
                 # Parent died without running its exit handler (e.g. SIGKILL):
                 # drain what is queued, then stop so we never leak.
-                rm -rf "${_OTEL_TMPDIR}/flush.lock"
+                rm -rf "${_OTEL_TMPDIR}/flush.lock" "${_OTEL_TMPDIR}/metrics_flush.lock"
                 _otel_logs_flush 2>/dev/null
+                _otel_metrics_flush 2>/dev/null
                 exit 0
             fi
-            elapsed=$((elapsed + 1))
+            elapsed=$((elapsed + 1)); melapsed=$((melapsed + 1))
             n=$(_otel_spool_count)
             if [ "${n:-0}" -gt "$_OTEL_MAX_QUEUE_SIZE" ]; then
                 ls "$_OTEL_SPOOL" | tail -n +$((_OTEL_MAX_QUEUE_SIZE + 1)) \
@@ -1300,8 +1542,11 @@ _otel_start_background_flush() {
             fi
             if [ "$elapsed" -ge "$_OTEL_BATCH_INTERVAL_S" ]; then
                 [ "${n:-0}" -gt 0 ] && _otel_logs_flush 2>/dev/null
-                _otel_metrics_flush 2>/dev/null
                 elapsed=0
+            fi
+            if [ "$melapsed" -ge "$_OTEL_METRIC_INTERVAL_S" ]; then
+                _otel_metrics_flush 2>/dev/null
+                melapsed=0
             fi
         done
     ) >/dev/null &
@@ -1342,6 +1587,10 @@ otel_init() {
     #   OTEL_ATTRIBUTE_COUNT_LIMIT          - max attributes per record (default: 128)
     #   OTEL_SHELL_BATCH_MODE               - "true": queue logs and export from a background
     #                                         batch processor instead of one POST per record
+    #   OTEL_METRIC_EXPORT_INTERVAL         - batch mode: ms between metric exports (default 60000)
+    #   OTEL_SHELL_METRICS_MAX_BATCH        - max metric series per export request (default 500)
+    #   OTEL_SHELL_GAUGE_KEEP               - "true": re-export gauges every interval even if
+    #                                         not updated (default: only if updated)
     #   OTEL_BLRP_SCHEDULE_DELAY            - batch mode: max ms between exports (default: 5000,
     #                                         rounded up to whole seconds)
     #   OTEL_BLRP_MAX_EXPORT_BATCH_SIZE     - batch mode: export as soon as this many records
@@ -1397,6 +1646,11 @@ otel_init() {
     local delay_ms="${OTEL_BLRP_SCHEDULE_DELAY:-5000}"
     _OTEL_BATCH_INTERVAL_S=$(awk -v ms="$delay_ms" 'BEGIN{printf "%d", (ms+999)/1000}')
     [ "$_OTEL_BATCH_INTERVAL_S" -lt 1 ] && _OTEL_BATCH_INTERVAL_S=1
+    local mi_ms="${OTEL_METRIC_EXPORT_INTERVAL:-60000}"
+    _OTEL_METRIC_INTERVAL_S=$(awk -v ms="$mi_ms" 'BEGIN{printf "%d", (ms+999)/1000}')
+    [ "$_OTEL_METRIC_INTERVAL_S" -lt 1 ] && _OTEL_METRIC_INTERVAL_S=1
+    _OTEL_METRICS_MAX_BATCH="${OTEL_SHELL_METRICS_MAX_BATCH:-500}"
+    _otel_is_true "${OTEL_SHELL_GAUGE_KEEP:-false}" && _OTEL_GAUGE_KEEP=1
     _OTEL_MAX_BATCH_SIZE="${OTEL_BLRP_MAX_EXPORT_BATCH_SIZE:-512}"
     _OTEL_MAX_QUEUE_SIZE="${OTEL_BLRP_MAX_QUEUE_SIZE:-2048}"
 

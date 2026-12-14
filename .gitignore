@@ -1,1 +1,2 @@
-opentelemetry-specification
+dist/
+.claude/settings.local.json

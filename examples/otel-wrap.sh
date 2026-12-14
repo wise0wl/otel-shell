@@ -11,7 +11,7 @@
 #   OTEL_BLRP_MAX_EXPORT_BATCH_SIZE lines, whichever comes first
 #
 # Env: all standard OTEL_* variables (see otel.sh), plus
-#   OTEL_SH                  path to otel.sh (default: ../otel.sh next to this script)
+#   OTEL_SH                  path to otel.sh (default: ../otel.sh, then /usr/share/otel-shell/otel.sh)
 #   OTEL_WRAP_STDERR_SEVERITY severity for stderr lines (default: WARN)
 # =============================================================================
 
@@ -19,7 +19,15 @@
 
 _here="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
 export OTEL_SHELL_BATCH_MODE="${OTEL_SHELL_BATCH_MODE:-true}"
-. "${OTEL_SH:-${_here}/../otel.sh}"
+if [ -z "${OTEL_SH:-}" ]; then
+    # source checkout (examples/ next to otel.sh), an installed prefix (bin/ next to
+    # share/otel-shell/), then the distro package location
+    for OTEL_SH in "${_here}/../otel.sh" "${_here}/otel.sh" \
+                   "${_here}/../share/otel-shell/otel.sh" /usr/share/otel-shell/otel.sh; do
+        [ -r "$OTEL_SH" ] && break
+    done
+fi
+. "$OTEL_SH"
 otel_init
 
 pump() {  # $1 = stream name, $2 = severity

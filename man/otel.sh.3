@@ -1,0 +1,340 @@
+.TH OTEL.SH 3 "2026-12-14" "otel-shell" "Library Functions Manual"
+.SH NAME
+otel.sh \- OpenTelemetry logs, traces and metrics for shell scripts
+.SH SYNOPSIS
+.nf
+\&. /usr/share/otel-shell/otel.sh
+otel_init [\fIservice_name\fR [\fIscope_name\fR [\fIscope_version\fR]]]
+otel_log \fISEVERITY\fR \fImessage\fR [\fIkey=value\fR ...]
+otel_log_{trace,debug,info,warn,error,fatal} \fImessage\fR [\fIkey=value\fR ...]
+otel_span_start \fIname\fR [\fIkind\fR [\fIparent_span_id\fR]]
+otel_span_end \fIspan_id\fR [\fIstatus\fR [\fImessage\fR]]
+otel_counter_add \fIname\fR \fIvalue\fR [\fIunit\fR [\fIkey=value\fR ...]]
+otel_flush
+.fi
+.PP
+.B otel-wrap
+\fIcommand\fR [\fIargs\fR ...]
+.SH DESCRIPTION
+.B otel.sh
+is a single-file OpenTelemetry SDK for bash 3.2+, bash 4/5 and zsh 5+. It sends logs,
+traces and metrics to any OTLP/HTTP endpoint (an OpenTelemetry Collector, Grafana Alloy,
+a vendor's OTLP ingest) using a JSON payload. It is sourced into a script; there is no
+daemon to install.
+.PP
+It needs
+.BR curl (1),
+.BR awk (1),
+.BR sed (1),
+.BR mktemp (1),
+and either
+.BR openssl (1)
+or
+.IR /dev/urandom .
+JSON escaping, base64 of IDs, number handling and timestamps use shell builtins.
+.PP
+Attributes are passed as
+.I key=value
+arguments. Values are typed automatically: integers become
+.IR intValue ,
+floats
+.IR doubleValue ,
+.B true
+and
+.B false
+.IR boolValue ,
+anything else
+.IR stringValue .
+.PP
+Pending telemetry is flushed when the script exits, including on SIGTERM and SIGINT.
+.SH FUNCTIONS
+.SS Initialization
+.TP
+.BR otel_init " [\fIservice_name\fR [\fIscope_name\fR [\fIscope_version\fR]]]"
+Read the
+.B OTEL_*
+environment variables and install the exit handler. Arguments override the environment.
+Idempotent. It is called automatically on the first
+.B otel_*
+call if omitted.
+.TP
+.B otel_flush
+Export pending logs and metrics now. Open spans are not exported.
+.SS Logs
+.TP
+.BR otel_log " \fISEVERITY\fR \fImessage\fR [\fIkey=value\fR ...]"
+Emit a log record. Severities are
+.BR TRACE ,
+.BR DEBUG ,
+.BR INFO ,
+.BR WARN ,
+.BR ERROR
+and
+.BR FATAL ,
+case-insensitive, with an optional suffix 2 to 4 (for example
+.BR DEBUG2 ).
+If a span is active the record carries its trace and span IDs.
+.TP
+.BR otel_log_trace ", " otel_log_debug ", " otel_log_info ", " otel_log_warn ", " otel_log_error ", " otel_log_fatal
+Shortcuts that take
+.I message
+and attributes.
+.SS Traces
+.TP
+.BR otel_span_start " \fIname\fR [\fIkind\fR [\fIparent_span_id\fR]]"
+Start a span. \fIkind\fR is INTERNAL (default), SERVER, CLIENT, PRODUCER or CONSUMER.
+The new span ID is returned in
+.BR $_OTEL_SPAN_ID .
+Call it directly, never inside
+.BR $(...) ,
+or the variable is lost to the subshell. A span started while another is active becomes its
+child.
+.TP
+.BR otel_span_set_attr " \fIspan_id\fR \fIkey\fR \fIvalue\fR"
+Set an attribute on a span.
+.TP
+.BR otel_span_add_event " \fIspan_id\fR \fIname\fR [\fIkey=value\fR ...]"
+Add an event to a span.
+.TP
+.BR otel_span_set_status " \fIspan_id\fR \fIOK|ERROR|UNSET\fR [\fImessage\fR]"
+Set the span status.
+.TP
+.BR otel_span_end " \fIspan_id\fR [\fIstatus\fR [\fImessage\fR]]"
+End a span and restore its parent as the active span.
+.TP
+.B otel_context_inject
+Export
+.B TRACEPARENT
+for the active span so child processes continue the trace.
+.TP
+.B otel_context_extract
+Read an incoming
+.BR TRACEPARENT .
+.B otel_init
+does this automatically.
+.SS Metrics
+.TP
+.BR otel_counter_add " \fIname\fR \fIvalue\fR [\fIunit\fR [\fIkey=value\fR ...]]"
+Add to a cumulative sum.
+.TP
+.BR otel_gauge_set " \fIname\fR \fIvalue\fR [\fIunit\fR [\fIkey=value\fR ...]]"
+Set the last value.
+.TP
+.BR otel_histogram_record " \fIname\fR \fIvalue\fR [\fIunit\fR [\fIkey=value\fR ...]]"
+Record into an explicit-bucket histogram. The default bounds are
+0 5 10 25 50 75 100 250 500 750 1000 2500 5000 7500 10000.
+.TP
+.B otel_gauge_set_many
+Read gauge points from standard input, one per line, with TAB-separated fields
+.IR "name value unit key=value ..." .
+Blank lines and lines starting with
+.B #
+are skipped. All points share one timestamp.
+.PP
+Each distinct name and attribute set is tracked separately. Counters and histograms are
+cumulative and exported on every flush. Gauges are exported only if updated since the last
+flush, unless
+.B OTEL_SHELL_GAUGE_KEEP=true
+is set.
+.SH OTEL-WRAP
+.B otel-wrap
+runs any command, forwards its output unchanged, and sends every line as a log record:
+standard output as INFO with
+.BR log.iostream=stdout ,
+standard error as WARN with
+.BR log.iostream=stderr .
+It logs
+.I command starting
+and
+.I command finished
+(INFO) or
+.I command failed
+(ERROR, with
+.BR process.exit.code ).
+The exit status of the command is preserved. Batch mode is on by default.
+.PP
+Set
+.B OTEL_WRAP_STDERR_SEVERITY
+to change the severity of standard error lines, and
+.B OTEL_SH
+to the path of otel.sh if it is not in a standard location.
+.SH BATCH MODE
+By default every
+.B otel_log
+call performs one HTTP request. With
+.B OTEL_SHELL_BATCH_MODE=true
+records are spooled to a private directory and one background process exports them when
+.B OTEL_BLRP_MAX_EXPORT_BATCH_SIZE
+records are queued or
+.B OTEL_BLRP_SCHEDULE_DELAY
+has elapsed, and metrics every
+.BR OTEL_METRIC_EXPORT_INTERVAL .
+If the main shell dies, the background process drains the queue and exits. Long-running scripts
+should use batch mode, otherwise metrics are exported only when the script ends.
+.SH ENVIRONMENT
+Standard OpenTelemetry variables:
+.TP
+.B OTEL_SDK_DISABLED
+.B true
+turns every call into a no-op.
+.TP
+.B OTEL_SERVICE_NAME
+The
+.B service.name
+resource attribute. Default
+.IR unknown_service .
+.TP
+.B OTEL_RESOURCE_ATTRIBUTES
+Extra resource attributes as
+.IR k=v,k=v .
+.TP
+.BR OTEL_LOGS_EXPORTER ", " OTEL_TRACES_EXPORTER ", " OTEL_METRICS_EXPORTER
+.BR otlp " (default), " console " (print to stderr) or " none .
+.TP
+.B OTEL_EXPORTER_OTLP_ENDPOINT
+Base URL, default
+.IR http://localhost:4318 .
+.IR /v1/logs ,
+.I /v1/traces
+or
+.I /v1/metrics
+is appended. Per-signal
+.BR OTEL_EXPORTER_OTLP_LOGS_ENDPOINT ,
+.B _TRACES_ENDPOINT
+and
+.B _METRICS_ENDPOINT
+are used as given.
+.TP
+.B OTEL_EXPORTER_OTLP_HEADERS
+.I key=value,key2=value2
+request headers, for authentication.
+.TP
+.B OTEL_EXPORTER_OTLP_TIMEOUT
+Milliseconds, default 10000.
+.TP
+.B OTEL_EXPORTER_OTLP_COMPRESSION
+.B none
+or
+.BR gzip .
+.TP
+.BR OTEL_EXPORTER_OTLP_CERTIFICATE ", " OTEL_EXPORTER_OTLP_CLIENT_CERTIFICATE ", " OTEL_EXPORTER_OTLP_CLIENT_KEY
+TLS and mTLS file paths.
+.TP
+.B OTEL_LOG_LEVEL
+Diagnostics of the SDK itself:
+.BR debug ,
+.BR info ,
+.B warn
+or
+.BR error .
+.TP
+.B TRACEPARENT
+Parent trace context from the calling process.
+.PP
+Shell-specific variables:
+.TP
+.B OTEL_SHELL_BATCH_MODE
+.B true
+enables batch mode. Default
+.BR false .
+.TP
+.B OTEL_BLRP_SCHEDULE_DELAY
+Batch mode: maximum milliseconds between log exports. Default 5000.
+.TP
+.B OTEL_BLRP_MAX_EXPORT_BATCH_SIZE
+Batch mode: export when this many records are queued. Default 512.
+.TP
+.B OTEL_BLRP_MAX_QUEUE_SIZE
+Batch mode: records beyond this are dropped. Default 2048.
+.TP
+.B OTEL_METRIC_EXPORT_INTERVAL
+Batch mode: milliseconds between metric exports. Default 60000.
+.TP
+.B OTEL_SHELL_METRICS_MAX_BATCH
+Maximum metric series per export request. Default 500.
+.TP
+.B OTEL_SHELL_GAUGE_KEEP
+.B true
+re-exports every gauge on every flush.
+.SH EXAMPLES
+Log from a script:
+.PP
+.nf
+.RS
+\&. /usr/share/otel-shell/otel.sh
+export OTEL_SERVICE_NAME=nightly-backup
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318
+otel_init
+otel_log_info "backup started" job.id=42 target=/mnt/data
+otel_log_error "checksum mismatch" file=a.tar.gz
+.RE
+.fi
+.PP
+Print payloads to standard error instead of sending them:
+.PP
+.nf
+.RS
+OTEL_LOGS_EXPORTER=console bash ./script.sh
+.RE
+.fi
+.PP
+A trace with a child span:
+.PP
+.nf
+.RS
+otel_span_start "deploy" SERVER
+deploy="$_OTEL_SPAN_ID"
+otel_span_start "migrate"
+migrate="$_OTEL_SPAN_ID"
+run_migrations || otel_span_set_status "$migrate" ERROR "migration failed"
+otel_span_end "$migrate"
+otel_span_end "$deploy" OK
+.RE
+.fi
+.PP
+Metrics:
+.PP
+.nf
+.RS
+otel_counter_add "jobs.processed" 1 "{job}" queue=default
+otel_histogram_record "job.duration" 183 ms queue=default
+printf '%s\et%s\et%s\et%s\en' tcp.rtt 12 ms peer=10.0.0.5 \e
+    tcp.cwnd 10 1 peer=10.0.0.5 | otel_gauge_set_many
+.RE
+.fi
+.PP
+Ship the output of an unmodified script, for example in a Kubernetes init container:
+.PP
+.nf
+.RS
+OTEL_SERVICE_NAME=db-migration \e
+OTEL_EXPORTER_OTLP_ENDPOINT=http://otel-collector:4318 \e
+    otel-wrap ./migrate.sh --env prod
+.RE
+.fi
+.SH LIMITATIONS
+OTLP/HTTP with JSON only; no gRPC or protobuf. Delivery is at most once: if an export fails
+after three attempts the records are dropped, and a SIGKILL can lose queued records. Whole-second
+clocks (bash before 5.0 without
+.BR EPOCHREALTIME )
+emulate sub-second precision. A script that assigns to the shell variable
+.B SECONDS
+can skew timestamps on bash 3.2 to 4.1 for up to ten seconds.
+.SH FILES
+.TP
+.I /usr/share/otel-shell/otel.sh
+The library.
+.TP
+.I /usr/bin/otel-wrap
+The command wrapper.
+.TP
+.I /usr/share/doc/otel-shell/
+README, changelog and examples.
+.SH SEE ALSO
+.BR curl (1),
+.BR bash (1),
+.BR zsh (1)
+.PP
+https://opentelemetry.io/docs/specs/otlp/
+.SH BUGS
+Report problems on the GitHub issue tracker of the project.

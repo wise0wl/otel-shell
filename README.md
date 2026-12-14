@@ -12,8 +12,8 @@ log scraping is disabled).
 
 - One file to source, no build step, no daemon to install.
 - Dependencies: `curl`, `awk`, `sed`, `mktemp`, and `openssl` or `/dev/urandom`.
-- Optional: `python3`/`perl` (nanosecond timestamps on macOS), `xxd` or `python3`
-  (spec-compliant base64 trace/span IDs).
+- **No python, perl, xxd or base64 needed.** JSON escaping, base64 of trace/span IDs, metric
+  IDs, type detection and timestamps are all done with shell builtins.
 - Configured through the standard `OTEL_*` environment variables.
 
 > Status: v0.1.0. Not an official OpenTelemetry SDK. OTLP/HTTP JSON only (no gRPC,
@@ -21,6 +21,7 @@ log scraping is disabled).
 
 ## Contents
 
+- [Installation](#installation)
 - [Quick start](#quick-start)
 - [Running a command and capturing its output (`otel-wrap.sh`)](#running-a-command-and-capturing-its-output-otel-wrapsh)
 - [Kubernetes init container example](#kubernetes-init-container-example)
@@ -29,7 +30,79 @@ log scraping is disabled).
 - [Batch mode](#batch-mode)
 - [Behavior and limitations](#behavior-and-limitations)
 - [Testing](#testing)
+- [Releases and packaging](#releases-and-packaging)
+- [License](#license)
 - [Repository layout](#repository-layout)
+
+## Installation
+
+Pick one. Every method installs the same files: the library at
+`/usr/share/otel-shell/otel.sh`, the `otel-wrap` command, and the `otel.sh(3)` man page.
+
+### Install from the apt repository
+
+Each release is published as an apt repository on GitHub Pages, at
+`https://wise0wl.github.io/otel-shell/` (replace `wise0wl/otel-shell` with this repository's path). It has two
+suites, one per Debian release:
+
+| Suite | Debian | Use it on |
+|---|---|---|
+| `trixie` | 13 (stable) | Debian 13, Ubuntu 24.04 and newer |
+| `bookworm` | 12 (oldstable) | Debian 12, Ubuntu 22.04 |
+
+The package is architecture-independent (shell scripts), so the same suites work on Ubuntu and
+on any CPU architecture. Ubuntu has no suite of its own; pick the one with the closest `bash`
+and `curl`, as in the table.
+
+```bash
+# 1. trust the repository key
+sudo install -d -m 0755 /etc/apt/keyrings
+sudo curl -fsSL https://wise0wl.github.io/otel-shell/otel-shell.gpg -o /etc/apt/keyrings/otel-shell.gpg
+
+# 2. add the source (replace trixie with bookworm if needed)
+echo "deb [signed-by=/etc/apt/keyrings/otel-shell.gpg] https://wise0wl.github.io/otel-shell trixie main" \
+  | sudo tee /etc/apt/sources.list.d/otel-shell.list
+
+# 3. install
+sudo apt-get update
+sudo apt-get install otel-shell
+```
+
+If the maintainers have not configured a signing key, the repository is unsigned. Then skip step 1
+and use `deb [trusted=yes] https://wise0wl.github.io/otel-shell trixie main`. Only do that if you trust
+the network path and the repository.
+
+Upgrade with the normal `apt-get update && apt-get upgrade`.
+
+*For maintainers:* the repository lives on the `gh-pages` branch. Enable it once under
+**Settings > Pages > Source: Deploy from a branch > `gh-pages` / root**. To sign it, add the
+repository secrets `APT_GPG_PRIVATE_KEY` (`gpg --armor --export-secret-keys KEYID`) and, if the
+key has a passphrase, `APT_GPG_PASSPHRASE`.
+
+### Install a package from a GitHub release
+
+Every [release](../../releases) has these assets: `otel-shell_VERSION-1+deb12_all.deb` (Debian 12),
+`otel-shell_VERSION-1+deb13_all.deb` (Debian 13) and `otel-shell-VERSION-1.noarch.rpm`, plus
+`SHA256SUMS-packages`.
+
+```bash
+# Debian / Ubuntu
+gh release download --otel-shell wise0wl/otel-shell --pattern '*+deb13_all.deb'      # or +deb12
+sudo apt-get install ./otel-shell_*_all.deb
+
+# RHEL, Rocky, AlmaLinux, Fedora, Amazon Linux
+gh release download --otel-shell wise0wl/otel-shell --pattern '*.noarch.rpm'
+sudo dnf install ./otel-shell-*.noarch.rpm
+```
+
+### From source
+
+```bash
+sudo sh packaging/install.sh / /usr/local      # DESTDIR PREFIX
+# or just copy otel.sh anywhere and source it
+```
+
+After installing: `man otel.sh`, and in scripts `. /usr/share/otel-shell/otel.sh`.
 
 ## Quick start
 
@@ -171,9 +244,39 @@ otel_histogram_record "job.duration"  183 "ms" "queue=default"    # explicit-buc
 ```
 
 Arguments are `name value [unit] [key=value ...]`. Each unique name plus attribute set is
-tracked separately. Metrics are exported on `otel_flush` and at exit (and on the batch
-interval in batch mode). Default histogram bounds are
+tracked separately. Default histogram bounds are
 `0 5 10 25 50 75 100 250 500 750 1000 2500 5000 7500 10000`.
+
+**Many points at once: `otel_gauge_set_many`.** Reads stdin, one point per line, fields
+separated by TABs: `name  value  unit  key=value  key=value ...` (blank lines and `#` comments
+are skipped, malformed lines are warned about and skipped):
+
+```bash
+# one sample of one connection: several fields, same attributes
+peer="peer=10.0.0.5:443"
+printf '%s\t%s\t%s\t%s\n' \
+    tcp.rtt     12   ms "$peer" \
+    tcp.cwnd    10   1  "$peer" \
+    tcp.retrans  0   1  "$peer" \
+  | otel_gauge_set_many
+```
+
+All points in one call share one timestamp. Consecutive points with identical attributes reuse
+the attribute JSON and its hash. (A loop of plain `otel_gauge_set` calls gets the same reuse, so
+speed is about the same; `otel_gauge_set_many` is mainly more convenient.)
+
+**When metrics are exported**
+
+- At `otel_flush` and at exit, always.
+- In [batch mode](#batch-mode), also every `OTEL_METRIC_EXPORT_INTERVAL` (default 60 s) by the
+  background process. **Long-running scripts should enable batch mode**, otherwise metrics are
+  only exported when the script ends.
+- Counters and histograms are cumulative and are exported on every flush.
+- **Gauges are exported only if they were updated since the last flush**, then forgotten.
+  This keeps short-lived series (for example one per connection) from being re-reported forever.
+  Set `OTEL_SHELL_GAUGE_KEEP=true` to re-export every gauge on every flush instead.
+- Large sets are sent in requests of at most `OTEL_SHELL_METRICS_MAX_BATCH` series (default 500).
+- Gauge values must be numbers; a series with a non-numeric value is skipped.
 
 ## Configuration
 
@@ -200,7 +303,10 @@ Shell-specific variables:
 | Variable | Default | Notes |
 |---|---|---|
 | `OTEL_SHELL_BATCH_MODE` | `false` | `true` enables [batch mode](#batch-mode) |
-| `OTEL_BLRP_SCHEDULE_DELAY` | `5000` | batch mode: max ms between exports (whole seconds) |
+| `OTEL_METRIC_EXPORT_INTERVAL` | `60000` | batch mode: ms between metric exports (whole seconds) |
+| `OTEL_SHELL_METRICS_MAX_BATCH` | `500` | max metric series per export request |
+| `OTEL_SHELL_GAUGE_KEEP` | `false` | `true`: re-export gauges every flush even if not updated |
+| `OTEL_BLRP_SCHEDULE_DELAY` | `5000` | batch mode: max ms between **log** exports (whole seconds) |
 | `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE` | `512` | batch mode: export as soon as this many records are queued |
 | `OTEL_BLRP_MAX_QUEUE_SIZE` | `2048` | batch mode: records beyond this are dropped |
 
@@ -218,7 +324,8 @@ With `OTEL_SHELL_BATCH_MODE=true`:
    plus `mv`, so it is atomic and safe from pipeline subshells).
 2. A single background process owns exporting. Every second it checks the queue and exports:
    - **full batches** as soon as `OTEL_BLRP_MAX_EXPORT_BATCH_SIZE` records are queued, and
-   - **everything queued** once `OTEL_BLRP_SCHEDULE_DELAY` has elapsed (this also flushes metrics).
+   - **everything queued** once `OTEL_BLRP_SCHEDULE_DELAY` has elapsed, and
+   - **metrics** every `OTEL_METRIC_EXPORT_INTERVAL` (a separate, slower clock).
 3. On exit, the remaining records are flushed. If the main process dies without running its
    exit handler, the background process drains the queue and then stops itself.
 
@@ -227,11 +334,32 @@ background process and the exit flush from sending the same records twice.
 
 ## Behavior and limitations
 
-- **Pure shell, so each log call forks several processes** (timestamp, JSON escaping, ID
-  generation). It is fine for hundreds to low thousands of records per run, not for
-  hot loops.
-- **Timestamps** need GNU `date`, `python3` or `perl` for nanoseconds. Otherwise they have
-  one-second precision.
+- **Cost per call.** The hot path (attributes, escaping, timestamps, metric state) uses
+  builtins only. Measured per `otel_gauge_set` with three attributes: about 0.3 ms when the
+  attributes repeat the previous call's (the usual case for a loop sampling one connection), and
+  about 4 ms (bash 3.2), 2.7 ms (bash 5) or 1.5 ms (zsh) when every call has new attributes.
+  Exporting 500 series takes roughly 0.3-0.4 s. Trace/span ID generation still calls `openssl`
+  or `od`, and counters with float values call `awk`.
+- **Timestamps** use the cheapest clock the shell has:
+
+  | Shell | Clock | Precision |
+  |---|---|---|
+  | zsh | `zmodload zsh/datetime` (`$EPOCHREALTIME`) | microseconds, no fork |
+  | bash 5.0+ | `$EPOCHREALTIME` | microseconds, no fork |
+  | bash 4.2+ without `EPOCHREALTIME` | `printf '%(%s)T'` builtin | whole seconds, no fork |
+  | bash 3.2 - 4.1 (macOS `/bin/bash`) | `$SECONDS` + a base synced from `date` every 10 s | whole seconds, about one fork per 10 s |
+  | anything else | `date +%s` | whole seconds, one fork per call |
+
+  The `$SECONDS` clock is exact (bash derives it from whole epoch seconds, and follows wall-clock
+  changes). The one way to break it is a script that **assigns** `SECONDS`, which is common for
+  timing code: setting it to `0` is detected and re-synced immediately, but setting it to a larger
+  value skews timestamps by that amount until the next re-sync (at most 10 s).
+
+  For the whole-second clocks, nanoseconds are *emulated*: `seconds * 1000000000` plus a
+  1 microsecond step per record within the same second, so records from one process keep
+  their order but sub-second values are not real wall-clock time.
+- **Non-ASCII text** is passed through as UTF-8 (not `\uXXXX`-escaped); control characters
+  are escaped.
 - **At-most-once delivery, no persistence.** If an export fails after its retries, those
   records are dropped. A SIGKILL can lose records that were still queued.
 - **zsh:** the exit flush uses the `zshexit` hook, which runs when the main shell exits but
@@ -252,11 +380,43 @@ bash tests/run_tests.sh -v     # show passing tests too
 The tests need no network. Exporters are set to `none`, and the batch-processor tests put a
 stub `curl` on `PATH` that counts the records in each POST.
 
+## Releases and packaging
+
+Branches and workflows (`.github/workflows/`):
+
+| Workflow | Runs when | Does |
+|---|---|---|
+| `test.yml` | push to `release/**`; pull requests into `release/**` or `main` | lint, then the test suite on Ubuntu (bash 5.1, 5.2, zsh) and macOS (bash 3.2, brew bash 5, zsh) |
+| `release.yml` | a `release/*` pull request is **merged into `main`** | tests the merge commit, tags `vX.Y.Z`, creates the GitHub release with the changelog section as notes and the source tarball, `otel.sh`, `otel-wrap.sh`, man page and `SHA256SUMS` attached |
+| `packages.yml` | after `release.yml`; or run by hand with a tag | builds `.deb` for Debian 12 and 13 and a noarch `.rpm`, smoke-tests installing them, attaches them to the release, and updates the apt repository on `gh-pages` |
+
+To cut a release:
+
+```bash
+git switch -c release/1.2.3 main
+scripts/prepare-release.sh 1.2.3      # CHANGELOG [Unreleased] -> [1.2.3], bumps otel.sh and this README
+git commit -am "Release 1.2.3" && git push -u origin release/1.2.3
+# open a pull request into main; tests run; merge it
+```
+
+Day-to-day changes go under `## [Unreleased]` in [CHANGELOG.md](CHANGELOG.md). The release
+workflow fails if the version in `otel.sh` has no changelog entries, if the tag already exists, or
+if the branch name (`release/X.Y.Z`) disagrees with the version.
+
+## License
+
+Apache License 2.0. See [LICENSE](LICENSE).
+
 ## Repository layout
 
 | Path | Contents |
 |---|---|
 | `otel.sh` | the library |
+| `man/otel.sh.3` | man page (usage, configuration, examples) |
+| `CHANGELOG.md` | release notes; the release workflow publishes the matching section |
+| `scripts/` | `prepare-release.sh`, `release-notes.sh` |
+| `packaging/` | `install.sh`, `build-deb.sh`, `build-rpm.sh`, `rpm/otel-shell.spec`, `apt/update-otel-shell.sh` |
+| `.github/workflows/` | `test.yml`, `release.yml`, `packages.yml` |
 | `examples/basic-logs.sh`, `basic-traces.sh`, `basic-metrics.sh` | one runnable example per signal |
 | `examples/otel-wrap.sh` | run a command and ship its output as logs |
 | `tests/run_tests.sh` | unit and integration tests |

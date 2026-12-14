@@ -1,0 +1,100 @@
+name: Release
+
+# Merging a release/* branch into main cuts a release:
+#   1. run the tests on the merge commit
+#   2. tag vX.Y.Z (X.Y.Z comes from _OTEL_VERSION in otel.sh)
+#   3. create a GitHub release with the CHANGELOG.md section as its notes, plus the artifacts
+#   4. build the .deb (Debian 12 and 13) and .rpm packages, attach them to the release,
+#      and publish them to the apt repository (packages.yml)
+#
+# Prepare the release branch with scripts/prepare-release.sh X.Y.Z (see CHANGELOG.md).
+on:
+  pull_request:
+    types: [closed]
+    branches: [main]
+
+permissions:
+  contents: write
+
+jobs:
+  test:
+    name: Test merge commit
+    if: github.event.pull_request.merged == true && startsWith(github.event.pull_request.head.ref, 'release/')
+    uses: ./.github/workflows/test.yml
+    with:
+      ref: ${{ github.event.pull_request.merge_commit_sha }}
+
+  release:
+    name: Create release
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          fetch-depth: 0
+
+      - name: Determine the version
+        id: version
+        env:
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          version=$(sed -n 's/^_OTEL_VERSION="\(.*\)"/\1/p' otel.sh)
+          case "$version" in
+            [0-9]*.[0-9]*.[0-9]*) ;;
+            *) echo "::error::otel.sh has version '$version', expected X.Y.Z"; exit 1 ;;
+          esac
+          # release/1.2.3 or release/v1.2.3 must match the version in the code
+          want="${HEAD_REF#release/}"; want="${want#v}"
+          case "$want" in
+            [0-9]*.[0-9]*.[0-9]*)
+              [ "$want" = "$version" ] \
+                || { echo "::error::Branch $HEAD_REF does not match otel.sh version $version"; exit 1; } ;;
+          esac
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "::error::Tag v$version already exists. Bump the version with scripts/prepare-release.sh."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+
+      - name: Extract release notes
+        run: |
+          mkdir -p dist
+          scripts/release-notes.sh "${{ steps.version.outputs.version }}" > dist/RELEASE_NOTES.md \
+            || { echo "::error::CHANGELOG.md has no entries for ${{ steps.version.outputs.version }}"; exit 1; }
+          cat dist/RELEASE_NOTES.md
+
+      - name: Build release artifacts
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          git archive --format=tar.gz --prefix="otel-shell-$VERSION/" \
+            -o "dist/otel-shell-$VERSION.tar.gz" HEAD
+          cp otel.sh dist/otel.sh
+          cp examples/otel-wrap.sh dist/otel-wrap.sh
+          cp man/otel.sh.3 dist/otel.sh.3
+          (cd dist && sha256sum "otel-shell-$VERSION.tar.gz" otel.sh otel-wrap.sh otel.sh.3 > SHA256SUMS)
+          ls -l dist
+
+      - name: Create tag and GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.version.outputs.tag }}
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh release create "$TAG" \
+            --target "${{ github.event.pull_request.merge_commit_sha }}" \
+            --title "otel-shell $VERSION" \
+            --notes-file dist/RELEASE_NOTES.md \
+            "dist/otel-shell-$VERSION.tar.gz" dist/otel.sh dist/otel-wrap.sh dist/otel.sh.3 dist/SHA256SUMS
+
+  packages:
+    name: Build packages
+    needs: release
+    uses: ./.github/workflows/packages.yml
+    with:
+      tag: ${{ needs.release.outputs.tag }}
+    secrets: inherit
