@@ -1,0 +1,19 @@
+Architectures: all
+Codename: trixie
+Components: main
+Date: Mon, 14 Dec 2026 23:46:58 +0000
+Label: otel-shell
+Origin: otel-shell
+Suite: trixie
+MD5Sum:
+ fc1a16ef60d6baa6d39034a30551ab9e              917 main/binary-all/Packages
+ 21bebc19b6e4aa6c0c876086c64e4533              607 main/binary-all/Packages.gz
+SHA1:
+ bd9f75c9e6928a02382bb5db8dcce1341a8a704d              917 main/binary-all/Packages
+ 7ff5cd045b8a898723570c14f36448ba74d46bb0              607 main/binary-all/Packages.gz
+SHA256:
+ 834f104d86459829c00960e9a7309ca0136a3c46144c81eec0e591ff194d5aa3              917 main/binary-all/Packages
+ 2d436fe99dd2560404ba11a2421ae7b08fb207c086bb00e39966ad47a92fb054              607 main/binary-all/Packages.gz
+SHA512:
+ 91e491e0e966ee4bd14585eea21ae295f0dd98f08974a5d8f9e1e782127dcfbb845d30bc54035e1b07640cd448c9f4b820c842afa012b4c56a7a95b298838e4f              917 main/binary-all/Packages
+ 02df303cba245d62c68fbbca7d1e2e30fc8871e0394bce9d6abfa90fa8fa3f0b3f2e2b3dbed2050928739bb7b3b1ca243bcbb277f8b64f858978f8beda147888              607 main/binary-all/Packages.gz

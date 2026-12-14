@@ -1,0 +1,21 @@
+Package: otel-shell
+Architecture: all
+Version: 0.1.0-1+deb13
+Priority: optional
+Section: utils
+Maintainer: wise0wl <noreply@users.noreply.github.com>
+Installed-Size: 168
+Depends: bash, curl, awk
+Recommends: openssl
+Filename: pool/trixie/otel-shell_0.1.0-1+deb13_all.deb
+Size: 37340
+MD5sum: c729f341717c7e2565da2e3ba6b603aa
+SHA1: ad57c57adfa42d813a986dddf2cabe2ea1fafd3d
+SHA256: 7d1427f9bf078b50cc932808bd6e10df359d5527700ab329236861d2c268acb6
+SHA512: 44620d6f725c8913a7f8d363c97bf333c1498b3e6118fcfcef3b7aa03288c5047666f1cefce0b70ab06b32a6b32171dab03c5052c2cefa8d33da63a371375104
+Homepage: https://github.com/wise0wl/otel-shell
+Description: OpenTelemetry logs, traces and metrics for shell scripts
+ A single-file OpenTelemetry SDK for bash and zsh that sends logs, traces
+ and metrics to any OTLP/HTTP endpoint using a JSON payload. Includes
+ otel-wrap, which runs a command and ships its stdout and stderr as logs.
+

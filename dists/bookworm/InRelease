@@ -1,0 +1,29 @@
+-----BEGIN PGP SIGNED MESSAGE-----
+Hash: SHA512
+
+Architectures: all
+Codename: bookworm
+Components: main
+Date: Mon, 14 Dec 2026 23:46:56 +0000
+Label: otel-shell
+Origin: otel-shell
+Suite: bookworm
+MD5Sum:
+ 55b7ed0f3abad7e0e34c87d6aa58cf1d              919 main/binary-all/Packages
+ 914c3cbb8c3c73b1e085d36f11a9ac84              613 main/binary-all/Packages.gz
+SHA1:
+ a09cc0201ddbeec6aa8c1497787b606ef3e12b6b              919 main/binary-all/Packages
+ bd27324a573c2a566a0dd01a58e3d3778e7207e2              613 main/binary-all/Packages.gz
+SHA256:
+ 6effee123781ff3137dc840ab9f1deb86e4cc6b84de35c601ac00bb9ec8fa987              919 main/binary-all/Packages
+ edbbdb9a8aa3f21c763c76ca5f60c7a842ef1eefd150b9b3edfb2f16ec3dbf08              613 main/binary-all/Packages.gz
+SHA512:
+ 5f0095fa8bb15b0f9e7ae9960a7b649f4205620e29d3eac762db823abbc39102a9b025b02673f74e1bbb3cd0afdb6257db69418fe18ad4fb8e1fb5a8677d20f4              919 main/binary-all/Packages
+ 2f75c95cb2c96c1a2dd940a9d950d480b16c0b3c37b4e53d2f6596c27e7124568922f67251170ed0796182a450d29095b189bc77f1e3114948293251f65b76e0              613 main/binary-all/Packages.gz
+-----BEGIN PGP SIGNATURE-----
+
+iHUEARYKAB0WIQS1N7hptHz+cyfwP0gLbJxwO2YbWgUCayB/8AAKCRALbJxwO2Yb
+WtZQAP0WuKO/ta1LAaoWtlVYZKS1D2Ezj87Ni19q1GIBVYU02gEA4Uc3G61Rg8Hy
+ro3hV3SQJaNtcKQWw75ea8TrnJpJaw8=
+=w6kN
+-----END PGP SIGNATURE-----
