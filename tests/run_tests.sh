@@ -620,6 +620,224 @@ section "SDK Disabled"
 ) && _pass "SDK disabled: all calls are no-ops" || _fail "SDK disabled: unexpected behavior"
 
 # =============================================================================
+# SECTION: Pure-shell internals (no python/perl/xxd, no forks on the hot path)
+# =============================================================================
+section "Pure-shell Internals"
+
+# 1) The library must not call python, perl or xxd (comments are ignored).
+_bad=$(grep -v '^[[:space:]]*#' "${REPO_DIR}/otel.sh" | grep -E '(^|[^A-Za-z_])(python3?|perl|xxd)[[:space:]]' )
+assert_empty "library never invokes python/perl/xxd" "$_bad"
+
+# 2) Escaping, base64, metric id and clock work with an EMPTY PATH, i.e. no external command is used.
+_nofork=$(
+    PATH=/nonexistent
+    _otel_json_escape_v 'a"b\c'"$(printf '\001')"; _e="$_OTEL_ESC"
+    _otel_hex_to_b64_v 0123456789abcdef;            _b="$_OTEL_B64"
+    _otel_metric_id_v name '[]';                    _m="$_OTEL_MID"
+    _otel_value_type_json_v 3.5;                    _v="$_OTEL_VAL"
+    printf '%s|%s|%s|%s' "$_e" "$_b" "${#_m}" "$_v"
+)
+assert_eq "escape/b64/metric-id/value-type need no external commands" \
+    'a\"b\\c\u0001|ASNFZ4mrze8=|20|{"doubleValue":3.5}' "$_nofork"
+
+# 3) JSON escaping table
+_esc() { _otel_json_escape "$1"; }
+assert_eq "escape: plain unchanged"      'plain 10.0.0.1:80'  "$(_esc 'plain 10.0.0.1:80')"
+assert_eq "escape: quote"                'q\"x'               "$(_esc 'q"x')"
+assert_eq "escape: backslash"            'a\\b'               "$(_esc 'a\b')"
+assert_eq "escape: trailing backslash"   'x\\'                "$(_esc 'x\')"
+assert_eq "escape: mixed quote+backslash" 'a\\\"b'            "$(_esc 'a\"b')"
+assert_eq "escape: newline/tab/CR"       'a\nb\tc\rd'         "$(_esc "$(printf 'a\nb\tc\rd')")"
+assert_eq "escape: other control char"   'x\u0001\u001fy'     "$(_esc "x$(printf '\001\037')y")"
+assert_eq "escape: UTF-8 passes through" 'héllo ✓'            "$(_esc 'héllo ✓')"
+assert_eq "escape: empty"                ''                   "$(_esc '')"
+
+# 4) base64 of hex (known vectors)
+assert_eq "b64: 8 bytes"        'ASNFZ4mrze8='  "$(_otel_hex_to_b64 0123456789abcdef)"
+assert_eq "b64: 1 byte"         '/w=='          "$(_otel_hex_to_b64 ff)"
+assert_eq "b64: 2 bytes"        'Cv8='          "$(_otel_hex_to_b64 0aff)"
+assert_eq "b64: 16 bytes"       'ABEiM0RVZneImaq7zN3u/w==' "$(_otel_hex_to_b64 00112233445566778899aabbccddeeff)"
+assert_eq "b64: invalid hex returned as-is" 'zz'    "$(_otel_hex_to_b64 zz)"
+
+# 5) value type detection (no grep)
+assert_eq "type: int"        '{"intValue":"-12"}'        "$(_otel_value_type_json -12)"
+assert_eq "type: float"      '{"doubleValue":1.5e3}'     "$(_otel_value_type_json 1.5e3)"
+assert_eq "type: .5 is float" '{"doubleValue":.5}'       "$(_otel_value_type_json .5)"
+assert_eq "type: 5. is string" '{"stringValue":"5."}'    "$(_otel_value_type_json 5.)"
+assert_eq "type: 1.2.3 is string" '{"stringValue":"1.2.3"}' "$(_otel_value_type_json 1.2.3)"
+assert_eq "type: bool"       '{"boolValue":true}'        "$(_otel_value_type_json true)"
+assert_eq "type: empty"      '{"stringValue":""}'        "$(_otel_value_type_json '')"
+
+# 6) severity (any case, numeric suffix)
+assert_eq "severity: INFO"     "9"  "$(_otel_severity_number INFO)"
+assert_eq "severity: Warning"  "13" "$(_otel_severity_number Warning)"
+assert_eq "severity: error3"   "19" "$(_otel_severity_number error3)"
+assert_eq "severity: unknown"  "0"  "$(_otel_severity_number bogus)"
+
+# 7) metric id: stable, and distinct for distinct inputs
+_otel_metric_id_v cpu '[{"a":1}]'; _id1="$_OTEL_MID"
+_otel_metric_id_v cpu '[{"a":1}]'; _id2="$_OTEL_MID"
+_otel_metric_id_v cpu '[{"a":2}]'; _id3="$_OTEL_MID"
+_otel_metric_id_v cpux '[{"a":1}]'; _id4="$_OTEL_MID"
+assert_eq  "metric id: stable"                    "$_id1" "$_id2"
+assert_neq "metric id: differs on attrs"          "$_id1" "$_id3"
+assert_neq "metric id: differs on name"           "$_id1" "$_id4"
+assert_matches "metric id: 20 hex digits"         '^[0-9a-f]{20}$' "$_id1"
+
+# 8) clock tiers: every available mode yields 19-digit, current, non-decreasing ns timestamps
+_modes="date"
+[ -n "${BASH_VERSION:-}" ] && _modes="$_modes seconds"
+( printf -v _x '%(%s)T' -1 ) 2>/dev/null && _modes="$_modes printf"
+[ -n "${EPOCHREALTIME:-}" ] && _modes="$_modes realtime"
+[ -n "${ZSH_VERSION:-}" ] && _modes="date realtime"
+for _m in $_modes; do
+    _saved="$_OTEL_TS_MODE"; _OTEL_TS_MODE="$_m"; _OTEL_TS_LAST_SEC=0; _OTEL_TS_SEQ=0
+    _otel_now_ns; _t1="$_OTEL_NOW_NS"; _otel_now_ns; _t2="$_OTEL_NOW_NS"; _otel_now_ns; _t3="$_OTEL_NOW_NS"
+    _OTEL_TS_MODE="$_saved"
+    assert_matches "clock[$_m]: 19 digits"  '^[0-9]{19}$' "$_t1"
+    _wall=$(date +%s)
+    _diff=$(( _t1 / 1000000000 - _wall )); [ "$_diff" -lt 0 ] && _diff=$(( -_diff ))
+    [ "$_diff" -le 5 ] && _pass "clock[$_m]: within 5s of wall clock" || _fail "clock[$_m]: off by ${_diff}s"
+    [ "$_t1" -lt "$_t2" ] && [ "$_t2" -lt "$_t3" ] && _pass "clock[$_m]: strictly increasing" \
+        || _fail "clock[$_m]: not strictly increasing" "$_t1 < $_t2 < $_t3" "$_t1 $_t2 $_t3"
+done
+
+# 9) emulated precision (whole-second clock): same second -> +1us steps, new second -> reset
+_saved="$_OTEL_TS_MODE"; _OTEL_TS_MODE="date"; _OTEL_TS_LAST_SEC=0; _OTEL_TS_SEQ=0
+_otel_now_ns; _a="$_OTEL_NOW_NS"; _otel_now_ns; _b="$_OTEL_NOW_NS"
+_OTEL_TS_MODE="$_saved"
+if [ "$(( _a / 1000000000 ))" = "$(( _b / 1000000000 ))" ]; then
+    assert_eq "emulated precision: +1us within the same second" "1000" "$(( _b - _a ))"
+else
+    _skip "emulated precision" "second rolled over between calls"
+fi
+assert_matches "emulated precision: ns part is microsecond-aligned" '000$' "$_b"
+
+# 10) gauge: one state file, latest value wins, attrs preserved
+_g_before=$(ls "${_OTEL_TMPDIR}/metrics" 2>/dev/null | grep -c '^g_')
+otel_gauge_set "test.gauge" 1 "By" "conn=a" "n=1"
+otel_gauge_set "test.gauge" 2 "By" "conn=a" "n=1"
+otel_gauge_set "test.gauge" 9 "By" "conn=b" "n=2"
+_g_after=$(ls "${_OTEL_TMPDIR}/metrics" 2>/dev/null | grep -c '^g_')
+assert_eq "gauge: one file per distinct (name, attrs)" "2" "$(( _g_after - _g_before ))"
+_gf=$(_otel_gauge_file "test.gauge" "$(_otel_kv_args_to_attrs_json conn=a n=1)")
+assert_eq "gauge: latest value kept" "2" "$(_otel_metric_read_field "$_gf" VALUE)"
+assert_contains "gauge: JSON has asInt" '"asInt":"2"' "$(_otel_gauge_to_json "$_gf")"
+
+# 11) counter: integer fast path and float fallback
+otel_counter_add "test.cnt.i" 5 "1" "k=v"; otel_counter_add "test.cnt.i" 7 "1" "k=v"
+_cf=$(_otel_counter_file "test.cnt.i" "$(_otel_kv_args_to_attrs_json k=v)")
+assert_eq "counter: integer sum" "12" "$(_otel_metric_read_field "$_cf" VALUE)"
+otel_counter_add "test.cnt.f" 1.5 "1"; otel_counter_add "test.cnt.f" 2 "1"
+_cf=$(_otel_counter_file "test.cnt.f" "$(_otel_kv_args_to_attrs_json)")
+assert_eq "counter: float sum" "3.5" "$(_otel_metric_read_field "$_cf" VALUE)"
+otel_counter_add "test.cnt.o" 08 "1"; otel_counter_add "test.cnt.o" 1 "1"
+_cf=$(_otel_counter_file "test.cnt.o" "$(_otel_kv_args_to_attrs_json)")
+assert_eq "counter: leading zero is not octal" "9" "$(_otel_metric_read_field "$_cf" VALUE)"
+
+# =============================================================================
+# SECTION: bash 3.x clock ($SECONDS), gauge_set_many, metrics flush
+# =============================================================================
+section "Seconds Clock"
+if [ -n "${BASH_VERSION:-}" ]; then
+    _saved="$_OTEL_TS_MODE"; _OTEL_TS_MODE="seconds"; _OTEL_SEC_BASE=""
+    _otel_now_ns; _s1="$_OTEL_NOW_NS"
+    _wall=$(date +%s); _d=$(( _s1 / 1000000000 - _wall )); [ "$_d" -lt 0 ] && _d=$(( -_d ))
+    [ "$_d" -le 1 ] && _pass "seconds clock: matches date +%s" || _fail "seconds clock: off by ${_d}s"
+    # script resets SECONDS: must re-sync immediately, not drift
+    _OTEL_SEC_LAST=50; _OTEL_SEC_SYNC=50; SECONDS=0
+    _otel_now_ns; _s2="$_OTEL_NOW_NS"
+    _wall=$(date +%s); _d=$(( _s2 / 1000000000 - _wall )); [ "$_d" -lt 0 ] && _d=$(( -_d ))
+    [ "$_d" -le 1 ] && _pass "seconds clock: re-syncs after SECONDS reset to 0" || _fail "seconds clock: off by ${_d}s after reset"
+    # no fork between syncs: 200 calls take far less than 200 date forks would
+    _t0=$SECONDS; _i=0; while [ "$_i" -lt 200 ]; do _i=$((_i+1)); _otel_now_ns; done
+    [ $(( SECONDS - _t0 )) -le 1 ] && _pass "seconds clock: 200 calls in <=1s (no per-call fork)" || _fail "seconds clock: slow"
+    _OTEL_TS_MODE="$_saved"
+else
+    _skip "seconds clock" "bash only"
+fi
+
+section "Gauge Set Many"
+_gm() { printf '%s\t%s\t%s\t%s\t%s\n' "$@"; }
+{
+  _gm tcp.rtt 12 ms peer=a:1 proc=x
+  _gm tcp.cwnd 10 "" peer=a:1 proc=x          # empty unit -> "1"
+  printf '# a comment\n\n'
+  printf 'bad-line-no-value\n'
+  _gm 'tcp.rtt' 99 ms peer=b:2 proc=x
+} | otel_gauge_set_many 2>"${TMPDIR:-/tmp}/gm.err"
+_gm_err=$(cat "${TMPDIR:-/tmp}/gm.err"); rm -f "${TMPDIR:-/tmp}/gm.err"
+assert_contains "gauge_many: malformed line warned" "malformed" "$_gm_err"
+_a=$(_otel_kv_args_to_attrs_json peer=a:1 proc=x)
+_f1=$(_otel_gauge_file tcp.rtt  "$_a"); _f2=$(_otel_gauge_file tcp.cwnd "$_a")
+_f3=$(_otel_gauge_file tcp.rtt  "$(_otel_kv_args_to_attrs_json peer=b:2 proc=x)")
+assert_eq "gauge_many: value stored"             "12" "$(_otel_metric_read_field "$_f1" VALUE)"
+assert_eq "gauge_many: empty unit defaults to 1" "1"  "$(_otel_metric_read_field "$_f2" UNIT)"
+assert_eq "gauge_many: other attrs -> other series" "99" "$(_otel_metric_read_field "$_f3" VALUE)"
+# same file content as the single-call API (apart from the timestamp)
+otel_gauge_set tcp.rtt 12 ms peer=a:1 proc=x
+assert_eq "gauge_many: same series as otel_gauge_set" "12" "$(_otel_metric_read_field "$_f1" VALUE)"
+assert_eq "gauge_many: attrs memo does not leak between series" \
+    "$(_otel_metric_read_field "$_f1" ATTRS)" "$_a"
+
+section "Metrics Flush"
+_MF_DIR=$(mktemp -d "${TMPDIR:-/tmp}/otel_mflush_XXXXXX")
+mkdir -p "${_MF_DIR}/bin"
+cat > "${_MF_DIR}/bin/curl" <<'STUB'
+#!/bin/sh
+cfg=""; f=""
+while [ $# -gt 0 ]; do case "$1" in --config) cfg="$2";; --data-binary) f="${2#@}";; esac; shift; done
+if grep -q 'v1/metrics' "$cfg"; then
+    echo "metrics $(grep -o '"description":' "$f" | wc -l | tr -d ' ')" >> "$CURL_LOG"
+else
+    echo "logs $(grep -o '"timeUnixNano"' "$f" | wc -l | tr -d ' ')" >> "$CURL_LOG"
+fi
+STUB
+chmod +x "${_MF_DIR}/bin/curl"
+_mf() {  # run "$1" in a fresh initialized shell with stub curl; echo the metrics POST sizes
+    : > "${_MF_DIR}/log"
+    (
+        export PATH="${_MF_DIR}/bin:$PATH" CURL_LOG="${_MF_DIR}/log"
+        export OTEL_SERVICE_NAME=mf-test OTEL_METRICS_EXPORTER=otlp OTEL_LOGS_EXPORTER=none
+        unset _OTEL_LOADED _OTEL_INITIALIZED
+        . "${REPO_DIR}/otel.sh"
+        otel_init
+        eval "$1"
+        _otel_shutdown() { :; }     # the tests call _otel_metrics_flush themselves; no extra exit flush
+    ) >/dev/null 2>&1
+    grep '^metrics' "${_MF_DIR}/log" | awk '{printf "%s ", $2}'
+}
+assert_eq "flush: gauge sent once, then nothing, then again after an update (+counter)" "1 2 1 " \
+    "$(_mf 'otel_gauge_set g 1; _otel_metrics_flush; _otel_metrics_flush; otel_gauge_set g 2; otel_counter_add c 1; _otel_metrics_flush; _otel_metrics_flush')"
+assert_eq "flush: updated gauge + counter in one request, stale gauge dropped" "2 1 " \
+    "$(_mf 'otel_gauge_set g 1; otel_counter_add c 1; _otel_metrics_flush; _otel_metrics_flush' | tr -s ' ' | sed 's/ *$/ /')"
+assert_eq "flush: OTEL_SHELL_GAUGE_KEEP re-exports gauges" "1 1 " \
+    "$(OTEL_SHELL_GAUGE_KEEP=true _mf 'otel_gauge_set g 1; _otel_metrics_flush; _otel_metrics_flush' | tr -s ' ')"
+assert_eq "flush: chunked by OTEL_SHELL_METRICS_MAX_BATCH (5 series, max 2)" "2 2 1 " \
+    "$(OTEL_SHELL_METRICS_MAX_BATCH=2 _mf 'for i in 1 2 3 4 5; do otel_gauge_set g$i $i; done; _otel_metrics_flush')"
+assert_eq "flush: non-numeric gauge value is skipped, others exported" "1 " \
+    "$(_mf 'otel_gauge_set bad not-a-number; otel_gauge_set ok 3; _otel_metrics_flush')"
+assert_eq "flush: histogram exported" "1 " \
+    "$(_mf 'otel_histogram_record h 5 ms; otel_histogram_record h 50 ms; _otel_metrics_flush')"
+
+# Daemon exports metrics on OTEL_METRIC_EXPORT_INTERVAL (not only at exit)
+: > "${_MF_DIR}/log"
+(
+    export PATH="${_MF_DIR}/bin:$PATH" CURL_LOG="${_MF_DIR}/log"
+    export OTEL_SERVICE_NAME=mf-test OTEL_METRICS_EXPORTER=otlp OTEL_LOGS_EXPORTER=none
+    export OTEL_SHELL_BATCH_MODE=true OTEL_METRIC_EXPORT_INTERVAL=2000
+    unset _OTEL_LOADED _OTEL_INITIALIZED
+    . "${REPO_DIR}/otel.sh"
+    otel_init
+    otel_gauge_set periodic 7
+    sleep 4
+    cp "${_MF_DIR}/log" "${_MF_DIR}/mid"        # what had been exported BEFORE exit
+) >/dev/null 2>&1
+assert_eq "daemon: metrics exported on the metric interval, before exit" "metrics 1" "$(cat "${_MF_DIR}/mid" | tr '\n' ' ' | sed 's/ *$//')"
+[ -n "${ZSH_VERSION:-}" ] && sleep 2
+rm -rf "$_MF_DIR"
+
+# =============================================================================
 # SECTION: Batch Processor (spool + background daemon)
 # Uses a stub `curl` on PATH that appends "<seconds> <record-count>" per POST.
 # =============================================================================

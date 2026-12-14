@@ -1,0 +1,92 @@
+name: Tests
+
+# Runs the test suite on every merge (push) to a release branch, and on pull requests into
+# release branches or main. Also called by release.yml before a release is cut.
+on:
+  push:
+    branches: ["release/**"]
+  pull_request:
+    branches: ["release/**", main]
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref or SHA to test (default: the triggering commit)"
+        type: string
+        default: ""
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}-${{ inputs.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint:
+    name: Lint and changelog
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Syntax check
+        run: |
+          bash -n otel.sh
+          for f in examples/*.sh tests/run_tests.sh; do bash -n "$f"; done
+          for f in scripts/*.sh packaging/*.sh packaging/apt/*.sh; do sh -n "$f"; done
+
+      - name: Lint the man page
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mandoc
+          mandoc -Tlint -Wwarning man/otel.sh.3
+
+      - name: Check the changelog (pull requests into main)
+        if: github.base_ref == 'main'
+        run: |
+          version=$(sed -n 's/^_OTEL_VERSION="\(.*\)"/\1/p' otel.sh)
+          echo "otel.sh version: $version"
+          scripts/release-notes.sh "$version" > /dev/null \
+            || { echo "::error::CHANGELOG.md has no entries for [$version]. Run scripts/prepare-release.sh $version"; exit 1; }
+
+  test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: "Ubuntu 24.04 / bash 5.2", os: ubuntu-24.04, shell: bash }
+          - { name: "Ubuntu 24.04 / zsh",      os: ubuntu-24.04, shell: zsh }
+          - { name: "Ubuntu 22.04 / bash 5.1", os: ubuntu-22.04, shell: bash }
+          #- { name: "macOS / bash 3.2",        os: macos-latest, shell: /bin/bash }
+          #- { name: "macOS / bash 5 (brew)",   os: macos-latest, shell: brew-bash }
+          #- { name: "macOS / zsh",             os: macos-latest, shell: zsh }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Install shells
+        run: |
+          case "${{ matrix.shell }}" in
+            zsh)
+              command -v zsh >/dev/null || sudo apt-get install -y -qq zsh ;;
+            brew-bash)
+              brew install bash ;;
+          esac
+
+      - name: Show versions
+        run: |
+          shell="${{ matrix.shell }}"
+          [ "$shell" = brew-bash ] && shell="$(brew --prefix)/bin/bash"
+          "$shell" --version | head -n 1
+          curl --version | head -n 1
+
+      - name: Run tests
+        run: |
+          shell="${{ matrix.shell }}"
+          [ "$shell" = brew-bash ] && shell="$(brew --prefix)/bin/bash"
+          "$shell" tests/run_tests.sh

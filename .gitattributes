@@ -1,0 +1,5 @@
+# keep the vendored spec copy and CI plumbing out of source tarballs
+opentelemetry-specification export-ignore
+.github export-ignore
+.claude export-ignore
+.gitattributes export-ignore
