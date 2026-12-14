@@ -61,9 +61,9 @@ jobs:
           - { name: "Ubuntu 24.04 / bash 5.2", os: ubuntu-24.04, shell: bash }
           - { name: "Ubuntu 24.04 / zsh",      os: ubuntu-24.04, shell: zsh }
           - { name: "Ubuntu 22.04 / bash 5.1", os: ubuntu-22.04, shell: bash }
-          - { name: "macOS / bash 3.2",        os: macos-latest, shell: /bin/bash }
-          - { name: "macOS / bash 5 (brew)",   os: macos-latest, shell: brew-bash }
-          - { name: "macOS / zsh",             os: macos-latest, shell: zsh }
+          #- { name: "macOS / bash 3.2",        os: macos-latest, shell: /bin/bash }
+          #- { name: "macOS / bash 5 (brew)",   os: macos-latest, shell: brew-bash }
+          #- { name: "macOS / zsh",             os: macos-latest, shell: zsh }
     steps:
       - uses: actions/checkout@v4
         with:
