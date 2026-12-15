@@ -9,7 +9,7 @@ Release process: add entries under `## [Unreleased]` as you work. To cut a relea
 entries into a dated `X.Y.Z` section and bumps the version in `otel.sh`. Merging the release
 branch into `main` publishes a GitHub release using that section as its notes.
 
-## [Unreleased]
+## [0.1.0]
 
 ### Added
 - Batch mode (`OTEL_SHELL_BATCH_MODE=true`): log records are spooled to disk and exported by one
