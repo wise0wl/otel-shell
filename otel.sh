@@ -28,7 +28,7 @@
 _OTEL_LOADED=1
 
 # ── Version and SDK Constants ─────────────────────────────────────────────────
-_OTEL_VERSION="0.1.0"
+_OTEL_VERSION="0.2.0"
 _OTEL_SDK_NAME="opentelemetry"
 _OTEL_SDK_LANGUAGE="shell"
 _OTEL_DEFAULT_SCOPE="io.opentelemetry.shell"
