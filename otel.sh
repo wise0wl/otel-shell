@@ -63,6 +63,9 @@ _OTEL_METRICS_MAX_BATCH=500
 _OTEL_GAUGE_KEEP=0
 _OTEL_TMPDIR=""
 _OTEL_BG_PID=""
+_OTEL_AGG_PID=""         # awk metrics aggregator (batch mode only; see _otel_metrics_fifo_start)
+_OTEL_METRICS_FIFO=""
+_OTEL_METRIC_LINE_MAX=4000  # safety margin under Linux's 4096-byte PIPE_BUF (see otel_gauge_set/otel_counter_add/otel_histogram_record)
 _OTEL_TRACE_ID=""
 _OTEL_SPAN_ID=""        # currently active span
 _OTEL_TRACE_FLAGS="01"
@@ -1084,6 +1087,11 @@ otel_counter_add() {
     local name="$1" value="$2" unit="${3:-1}"
     shift 3 2>/dev/null || shift $#
 
+    if [ -n "$_OTEL_METRICS_FIFO" ]; then
+        _otel_metrics_fifo_send c "$name" "$value" "$unit" "$@" || return 1
+        return 0
+    fi
+
     _otel_attrs_prepare "$@"
     local attrs_json="$_OTEL_ATTRS"
     _otel_metric_file_v c "$name" "$attrs_json" "$_OTEL_ATTRS_H"
@@ -1116,6 +1124,16 @@ otel_gauge_set() {
     local name="$1" value="$2" unit="${3:-1}"
     shift 3 2>/dev/null || shift $#
 
+    if [ -n "$_OTEL_METRICS_FIFO" ]; then
+        # Batch mode: hand the raw fields to the aggregator over the fifo
+        # instead of escaping/hashing/file-writing here. Every attribute's
+        # JSON-escaping and the per-(name,attrs) accumulation happen on the
+        # aggregator side; this call is just string-building a line plus one
+        # write(2) to an already-open fd.
+        _otel_metrics_fifo_send g "$name" "$value" "$unit" "$@" || return 1
+        return 0
+    fi
+
     _otel_attrs_prepare "$@"
     _otel_metric_file_v g "$name" "$_OTEL_ATTRS" "$_OTEL_ATTRS_H"
     _otel_now_ns
@@ -1130,7 +1148,10 @@ otel_gauge_set_many() {
     # TAB-separated:   name <TAB> value <TAB> unit <TAB> key=value <TAB> key=value ...
     # Blank lines and lines starting with # are skipped. All points share one
     # timestamp (one clock read), and consecutive points with the same attributes
-    # reuse the attribute JSON and hash.
+    # reuse the attribute JSON and hash. In batch mode (OTEL_SHELL_BATCH_MODE=
+    # true) each line is instead handed to the fifo aggregator (see
+    # otel_gauge_set); the shared timestamp there is the next flush's, not
+    # this call's.
     #   printf '%s\t%s\t%s\t%s\n' tcp.rtt 12 ms "peer=10.0.0.1:80" tcp.cwnd 10 1 "peer=10.0.0.1:80" \
     #     | otel_gauge_set_many
     # Prints nothing; returns 0. Malformed lines are skipped with a warning.
@@ -1156,6 +1177,10 @@ otel_gauge_set_many() {
         fi
         name="$1"; value="$2"; unit="${3:-1}"
         if [ "$#" -ge 3 ]; then shift 3; else shift "$#"; fi
+        if [ -n "$_OTEL_METRICS_FIFO" ]; then
+            _otel_metrics_fifo_send g "$name" "$value" "$unit" "$@"
+            continue
+        fi
         _otel_attrs_prepare "$@"
         _otel_metric_file_v g "$name" "$_OTEL_ATTRS" "$_OTEL_ATTRS_H"
         printf 'NAME=%s\nUNIT=%s\nDESC=\nATTRS=%s\nVALUE=%s\nTIME_NS=%s\n' \
@@ -1171,6 +1196,11 @@ otel_histogram_record() {
 
     local name="$1" value="$2" unit="${3:-1}"
     shift 3 2>/dev/null || shift $#
+
+    if [ -n "$_OTEL_METRICS_FIFO" ]; then
+        _otel_metrics_fifo_send h "$name" "$value" "$unit" "$@" || return 1
+        return 0
+    fi
 
     _otel_attrs_prepare "$@"
     local attrs_json="$_OTEL_ATTRS"
@@ -1356,6 +1386,307 @@ _otel_metrics_export_chunk() {
     _otel_do_export "metrics" "$payload"
 }
 
+otel_metrics_export_raw() {
+    # Export pre-built OTLP Metric JSON object(s) in one request, wrapped in
+    # the configured resource/scope, using the configured exporter/retry.
+    # For a producer that assembles its own batch elsewhere (e.g. one Gauge
+    # per field, with every data point for a sampling tick folded into that
+    # field's "dataPoints" array by some other tool, such as an awk program
+    # that already parses the source data once) instead of accumulating one
+    # data point at a time through otel_gauge_set/otel_counter_add/
+    # otel_histogram_record. Keeps at most _OTEL_METRICS_MAX_BATCH top-level
+    # metric objects per call; split a larger batch across multiple calls.
+    # Usage: otel_metrics_export_raw '{"name":"...","gauge":{"dataPoints":[...]}},{...}'
+    [ "$_OTEL_SDK_DISABLED" = "1" ] && return 0
+    [ "$_OTEL_INITIALIZED" = "0" ] && otel_init
+    [ -z "$1" ] && return 0
+    _otel_metrics_export_chunk "$1"
+}
+
+# =============================================================================
+# SECTION 7b: Metrics aggregator (batch mode only)
+# =============================================================================
+# otel_gauge_set/otel_counter_add/otel_histogram_record's default path (see
+# below) does one file open+write+close per call, which is fine for
+# occasional calls but costs ~1ms/call even with every other per-call cost
+# (JSON escaping, hashing, timestamping) reduced to zero forks -- that floor
+# is the number of filesystem operations, not CPU work, and no amount of
+# escaping/hashing optimization changes it. A producer calling these hundreds
+# or thousands of times per second (e.g. once per socket per numeric field,
+# every second) needs a different mechanism: every call becomes one write(2)
+# to an already-open pipe (cheap, amortizes the one open() across the whole
+# process lifetime), and a single long-running awk process on the other end
+# accumulates per-(name,attrs) state in its own associative arrays --
+# gauges as last-value-wins, counters and histograms as running totals -- and
+# serializes/exports it on a timer -- no per-point file at all. Opt in with
+# OTEL_SHELL_BATCH_MODE=true; each function falls back to the original
+# per-file mechanism when batch mode is off, so a script making a handful of
+# metric calls over its whole lifetime (the common case) pays no new setup
+# cost.
+#
+# Benchmarked (otel-shell README's own microbenchmark harness, 150 sockets x
+# 39 fields = 5,850 gauge updates in one tick): ~0.13s of writer-side cost to
+# push all 5,850 points through the fifo (vs. ~6.3s calling otel_gauge_set
+# that many times against the per-file mechanism), ~0.33s end to end
+# including the aggregator serializing and this process reading the result
+# back out.
+#
+# Gauges, counters and histograms share one fifo and one aggregator process,
+# distinguished by a leading kind field ("g"/"c"/"h") on each line -- see
+# _otel_metrics_fifo_send. Gauges are last-value-wins and evicted if not
+# touched since the last flush (a closed socket's old value should stop
+# being reported, not linger); counters and histograms are cumulative and
+# are never evicted, matching the semantics of the file-based
+# _otel_metrics_flush path below. A counter/histogram series' startTimeUnixNano
+# is the timestamp of the flush in which it was first seen (not the moment of
+# its first call) -- consistent with the existing one-timestamp-per-flush
+# design (every point in a tick comes from one snapshot at effectively the
+# same instant), at the cost of a few milliseconds of imprecision on the very
+# first flush a series appears in.
+
+_otel_metrics_fifo_send() {
+    # Builds one aggregator line and writes it as a single write(2) call to
+    # the already-open fifo fd (see _otel_metrics_fifo_start). Shared by
+    # otel_gauge_set/otel_counter_add/otel_histogram_record's batch-mode path.
+    # Usage: _otel_metrics_fifo_send <kind: g|c|h> <name> <value> <unit> [key=value ...]
+    local kind="$1" name="$2" value="$3" unit="$4" a
+    shift 4 2>/dev/null || shift $#
+    local line="${kind}	${name}	${value}	${unit}"
+    for a in "$@"; do line="${line}	${a}"; done
+    # One write(2) call, under PIPE_BUF (4096 on Linux -- see `man 7 pipe`),
+    # is what keeps concurrent writers' lines from interleaving mid-message.
+    # Refuse rather than silently risk corrupting the stream for every other
+    # writer on the same fifo.
+    if [ "${#line}" -gt "$_OTEL_METRIC_LINE_MAX" ]; then
+        _otel_warn "otel_${kind}_*: line ${#line} bytes exceeds ${_OTEL_METRIC_LINE_MAX}-byte limit (risks non-atomic fifo writes); dropping ${name}"
+        return 1
+    fi
+    printf '%s\n' "$line" >&9
+}
+
+_otel_metrics_agg_write_program() {
+    # Writes the aggregator's awk program to $1. Kept as a function (not an
+    # inline heredoc at the call site) so it's easy to find and audit.
+    cat > "$1" <<'OTEL_AGG_AWK'
+# Metrics aggregator: reads TAB-separated lines from stdin --
+#   kind <TAB> name <TAB> value <TAB> unit <TAB> key=value <TAB> key=value ...
+# (kind is "g" gauge, "c" counter, or "h" histogram) or the literal line
+# "FLUSH", which serializes everything accumulated since the last flush into
+# one OTLP metrics array and writes it, plus a wall-clock ack, to the two
+# files given via -v resultfile=... -v ackfile=.... Bucket boundaries for
+# histograms come in via -v bounds="0 5 10 ...".
+#
+# Gauges are last-value-wins per (name,attrs) key, like a real gauge, not an
+# accumulating list of every update since the last flush. A gauge key not
+# updated since the last flush is dropped (not re-emitted with a stale
+# value) -- this is what keeps closed sockets from leaking forever. Counters
+# and histograms are cumulative for the aggregator's whole lifetime (like
+# the file-based _otel_metrics_flush path) and are never evicted -- a value
+# of 0 since startup is still real information, unlike a gauge for a socket
+# that no longer exists.
+#
+# Deliberately avoids systime(): a gawk-only extension, and not in mawk
+# either, so not portable across this project's `mawk | gawk` dependency
+# (and not available at all in macOS's bundled awk). One `date +%s.%N` call
+# per flush -- not per point -- is cheap and correct: every point in one
+# tick came from one `ss`-equivalent snapshot at effectively the same
+# instant, so one shared timestamp per flush is accurate, not a compromise.
+# For the same reason, a counter/histogram series' startTimeUnixNano is set
+# from the timestamp of the flush in which it is first seen, not the moment
+# of its first call.
+function jesc(s) {
+    gsub(/\\/, "\\\\", s); gsub(/"/, "\\\"", s)
+    return s
+}
+function buildattrs(f, n,    i, p, k, v, out) {
+    out = "["
+    for (i = 5; i <= n; i++) {
+        p = index(f[i], "=")
+        if (p < 1) continue
+        k = substr(f[i], 1, p - 1); v = substr(f[i], p + 1)
+        out = out (i > 5 ? "," : "") sprintf("{\"key\":\"%s\",\"value\":{\"stringValue\":\"%s\"}}", jesc(k), jesc(v))
+    }
+    return out "]"
+}
+function now_ns(   cmd, nowts, secs, frac) {
+    cmd = "date +%s.%N"
+    cmd | getline nowts
+    close(cmd)
+    secs = nowts; sub(/\..*/, "", secs)
+    frac = nowts; sub(/^[^.]*\./, "", frac)
+    frac = substr(frac "000000000", 1, 9)
+    return secs frac
+}
+function flush_now(   name, key, out, dp, i, b, nk, ns, bcounts, minmax) {
+    ns = now_ns()
+    out = ""
+    # Gauges: last-value-wins, evicted if not touched since the last flush.
+    for (name in seen) {
+        dp = ""
+        nk = nmember[name] + 0
+        for (i = 1; i <= nk; i++) {
+            key = memberkey[name, i]
+            dp = (dp == "" ? "" : dp ",") \
+                sprintf("{\"attributes\":%s,\"timeUnixNano\":\"%s\",\"asDouble\":%.17g}", attrsjson[key], ns, val[key])
+        }
+        out = (out == "" ? "" : out ",") \
+            sprintf("{\"name\":\"%s\",\"unit\":\"%s\",\"gauge\":{\"dataPoints\":[%s]}}", name, unit[name], dp)
+    }
+    # Counters: cumulative since aggregator startup, never evicted.
+    for (name in cseen) {
+        dp = ""
+        nk = cnmember[name] + 0
+        for (i = 1; i <= nk; i++) {
+            key = cmemberkey[name, i]
+            if (!(key in cstart)) cstart[key] = ns
+            dp = (dp == "" ? "" : dp ",") \
+                sprintf("{\"attributes\":%s,\"startTimeUnixNano\":\"%s\",\"timeUnixNano\":\"%s\",\"asDouble\":%.17g}", \
+                    cattrsjson[key], cstart[key], ns, cval[key])
+        }
+        out = (out == "" ? "" : out ",") \
+            sprintf("{\"name\":\"%s\",\"unit\":\"%s\",\"sum\":{\"dataPoints\":[%s],\"aggregationTemporality\":2,\"isMonotonic\":true}}", \
+                name, cunit[name], dp)
+    }
+    # Histograms: cumulative since aggregator startup, never evicted.
+    for (name in hseen) {
+        dp = ""
+        nk = hnmember[name] + 0
+        for (i = 1; i <= nk; i++) {
+            key = hmemberkey[name, i]
+            if (!(key in hstart)) hstart[key] = ns
+            bcounts = ""
+            for (b = 1; b <= nbounds + 1; b++) bcounts = bcounts (b > 1 ? "," : "") "\"" hbucket[key, b] + 0 "\""
+            minmax = sprintf(",\"min\":%.17g,\"max\":%.17g", hmin[key], hmax[key])
+            dp = (dp == "" ? "" : dp ",") \
+                sprintf("{\"attributes\":%s,\"startTimeUnixNano\":\"%s\",\"timeUnixNano\":\"%s\",\"count\":\"%d\",\"sum\":%.17g%s,\"explicitBounds\":%s,\"bucketCounts\":[%s]}", \
+                    hattrsjson[key], hstart[key], ns, hcount[key], hsum[key], minmax, bounds_json, bcounts)
+        }
+        out = (out == "" ? "" : out ",") \
+            sprintf("{\"name\":\"%s\",\"unit\":\"%s\",\"histogram\":{\"dataPoints\":[%s],\"aggregationTemporality\":2}}", \
+                name, hunit[name], dp)
+    }
+    printf "%s", out > resultfile
+    close(resultfile)
+    print ns > ackfile
+    close(ackfile)
+    # Evict gauge keys not touched this epoch: a closed socket's last value
+    # should stop being reported, not linger forever. Collect first, then
+    # delete -- mutating an array while iterating over it is not safe to
+    # rely on across awk implementations. Counters/histograms are never
+    # evicted (see header comment), so no equivalent pass for them.
+    nstale = 0
+    for (key in val) if (!(key in curkey)) stale[++nstale] = key
+    for (i = 1; i <= nstale; i++) { delete val[stale[i]]; delete attrsjson[stale[i]]; delete stale[i] }
+    for (name in seen) {
+        for (i = 1; i <= nmember[name]; i++) delete memberkey[name, i]
+        delete nmember[name]
+    }
+    for (name in seen) delete seen[name]
+    for (key in curkey) delete curkey[key]
+}
+BEGIN {
+    nbounds = split(bounds, boundsarr, " ")
+    bounds_json = "["
+    for (i = 1; i <= nbounds; i++) bounds_json = bounds_json (i > 1 ? "," : "") boundsarr[i] + 0
+    bounds_json = bounds_json "]"
+}
+{
+    if ($0 == "FLUSH") { flush_now(); next }
+    n = split($0, f, "\t")
+    if (n < 4) next
+    kind = f[1]; name = f[2]; value = f[3] + 0; u = f[4]
+    attrs = buildattrs(f, n)
+    key = name SUBSEP attrs
+    if (kind == "g") {
+        if (!(name in seen)) { seen[name] = 1; nmember[name] = 0 }
+        if (!(key in curkey)) { curkey[key] = 1; memberkey[name, ++nmember[name]] = key }
+        val[key] = value
+        attrsjson[key] = attrs
+        unit[name] = u
+    } else if (kind == "c") {
+        if (!(name in cseen)) { cseen[name] = 1; cnmember[name] = 0; cunit[name] = u }
+        if (!(key in ckeyseen)) {
+            ckeyseen[key] = 1; cmemberkey[name, ++cnmember[name]] = key
+            cval[key] = 0; cattrsjson[key] = attrs
+        }
+        cval[key] += value
+    } else if (kind == "h") {
+        if (!(name in hseen)) { hseen[name] = 1; hnmember[name] = 0; hunit[name] = u }
+        if (!(key in hkeyseen)) {
+            hkeyseen[key] = 1; hmemberkey[name, ++hnmember[name]] = key
+            hcount[key] = 0; hsum[key] = 0; hattrsjson[key] = attrs
+            hmin[key] = value; hmax[key] = value
+        }
+        hcount[key] += 1
+        hsum[key] += value
+        if (value < hmin[key]) hmin[key] = value
+        if (value > hmax[key]) hmax[key] = value
+        bidx = nbounds + 1
+        for (i = 1; i <= nbounds; i++) { if (value <= boundsarr[i] + 0) { bidx = i; break } }
+        hbucket[key, bidx] += 1
+    }
+}
+OTEL_AGG_AWK
+}
+
+_otel_metrics_fifo_start() {
+    # Creates the metrics fifo, launches the aggregator reading it, and opens
+    # this process's own write fd (9) onto it. Only called from otel_init
+    # when OTEL_SHELL_BATCH_MODE=true. Safe to call at most once per
+    # _OTEL_TMPDIR.
+    _OTEL_METRICS_FIFO="${_OTEL_TMPDIR}/metrics.fifo"
+    mkfifo "$_OTEL_METRICS_FIFO" 2>/dev/null || { _otel_warn "mkfifo failed; metrics fifo disabled, falling back to per-file otel_gauge_set/otel_counter_add/otel_histogram_record"; return 1; }
+    _otel_metrics_agg_write_program "${_OTEL_TMPDIR}/agg.awk"
+
+    # The aggregator subshell holds its own read-write fd on the fifo so it
+    # never sees EOF just because no producer happens to be writing at a
+    # given instant (the standard trick for a persistent fifo reader).
+    (
+        trap - EXIT SIGTERM SIGINT 2>/dev/null
+        exec 3<>"$_OTEL_METRICS_FIFO"
+        exec awk -v resultfile="${_OTEL_TMPDIR}/metrics.json" -v ackfile="${_OTEL_TMPDIR}/metrics.ack" \
+            -v bounds="$_OTEL_HISTO_BOUNDS" -f "${_OTEL_TMPDIR}/agg.awk" <&3
+    ) >/dev/null 2>&1 &
+    _OTEL_AGG_PID=$!
+
+    # This process's own write side: opened once, kept open for its whole
+    # lifetime, so every otel_gauge_set/otel_counter_add/otel_histogram_record
+    # call afterward is a single write(2) to an already-open fd -- no
+    # per-call open/close.
+    exec 9>"$_OTEL_METRICS_FIFO"
+    _otel_debug "Metrics aggregator started (PID=${_OTEL_AGG_PID}, fifo=${_OTEL_METRICS_FIFO})"
+}
+
+_otel_metrics_fifo_flush() {
+    # Tells the aggregator to serialize and hand back everything accumulated
+    # since the last flush, waits up to _OTEL_TIMEOUT_S for it to do so, and
+    # exports the result via otel_metrics_export_raw. Safe to call even if
+    # nothing was ever written (empty result -> otel_metrics_export_raw no-ops).
+    [ -n "$_OTEL_METRICS_FIFO" ] || return 0
+    local ackfile="${_OTEL_TMPDIR}/metrics.ack" resultfile="${_OTEL_TMPDIR}/metrics.json"
+    rm -f "$ackfile"
+    printf 'FLUSH\n' >&9 2>/dev/null || return 1
+
+    local waited=0
+    while [ ! -s "$ackfile" ]; do
+        sleep 0.05
+        waited=$(( waited + 1 ))
+        # ~0.05s * 20 per second of _OTEL_TIMEOUT_S
+        if [ "$waited" -ge "$(( _OTEL_TIMEOUT_S * 20 ))" ]; then
+            _otel_warn "metrics aggregator did not acknowledge flush within ${_OTEL_TIMEOUT_S}s; is PID ${_OTEL_AGG_PID} still alive?"
+            return 1
+        fi
+    done
+    # "Nothing to export this tick" is success, not failure -- must not be
+    # the function's last exit status, or a caller wrapping this in a plain
+    # `&&` chain (as the background timer loop does) kills itself the next
+    # time a tick happens to have no new data, under `set -e`.
+    if [ -s "$resultfile" ]; then
+        otel_metrics_export_raw "$(cat "$resultfile")"
+    fi
+    return 0
+}
+
 _otel_metrics_flush() {
     # Export accumulated metrics in chunks of at most _OTEL_METRICS_MAX_BATCH series.
     #  - counters/histograms are cumulative and exported every time;
@@ -1465,6 +1796,7 @@ otel_flush() {
 
     _otel_logs_flush
     _otel_metrics_flush
+    [ -n "$_OTEL_METRICS_FIFO" ] && _otel_metrics_fifo_flush
 }
 
 _otel_cleanup() {
@@ -1495,8 +1827,18 @@ _otel_shutdown() {
             _otel_warn "${unclosed} span(s) were not closed before script exit"
     fi
 
-    # Flush remaining telemetry
+    # Flush remaining telemetry (includes the metrics aggregator, if active)
     [ "$_OTEL_INITIALIZED" = "1" ] && otel_flush
+
+    # Stop the metrics aggregator only after that final flush has had its
+    # answer -- it's the one process holding the state we just asked it to
+    # hand back.
+    if [ -n "$_OTEL_AGG_PID" ]; then
+        exec 9>&- 2>/dev/null
+        kill "$_OTEL_AGG_PID" 2>/dev/null
+        wait "$_OTEL_AGG_PID" 2>/dev/null || true
+        _OTEL_AGG_PID=""
+    fi
 
     _otel_cleanup
     return $exit_code
@@ -1517,6 +1859,7 @@ _otel_start_background_flush() {
     fi
     (
         trap - EXIT SIGTERM SIGINT 2>/dev/null
+        set +e +o pipefail 2>/dev/null
         elapsed=0; melapsed=0
         while :; do
             sleep 1
@@ -1526,6 +1869,14 @@ _otel_start_background_flush() {
                 rm -rf "${_OTEL_TMPDIR}/flush.lock" "${_OTEL_TMPDIR}/metrics_flush.lock"
                 _otel_logs_flush 2>/dev/null
                 _otel_metrics_flush 2>/dev/null
+                if [ -n "$_OTEL_METRICS_FIFO" ]; then
+                    _otel_metrics_fifo_flush 2>/dev/null
+                    # The parent is gone and won't run _otel_shutdown, so
+                    # this daemon is the aggregator's only remaining owner --
+                    # without this it would sit forever holding the fifo
+                    # open, waiting for input nobody will ever send again.
+                    [ -n "$_OTEL_AGG_PID" ] && kill "$_OTEL_AGG_PID" 2>/dev/null
+                fi
                 exit 0
             fi
             elapsed=$((elapsed + 1)); melapsed=$((melapsed + 1))
@@ -1546,6 +1897,7 @@ _otel_start_background_flush() {
             fi
             if [ "$melapsed" -ge "$_OTEL_METRIC_INTERVAL_S" ]; then
                 _otel_metrics_flush 2>/dev/null
+                [ -n "$_OTEL_METRICS_FIFO" ] && _otel_metrics_fifo_flush 2>/dev/null
                 melapsed=0
             fi
         done
@@ -1591,6 +1943,11 @@ otel_init() {
     #   OTEL_SHELL_METRICS_MAX_BATCH        - max metric series per export request (default 500)
     #   OTEL_SHELL_GAUGE_KEEP               - "true": re-export gauges every interval even if
     #                                         not updated (default: only if updated)
+    #   OTEL_SHELL_METRIC_LINE_MAX          - batch mode: max bytes per otel_gauge_set/
+    #                                         otel_counter_add/otel_histogram_record fifo
+    #                                         line before it's dropped with a warning
+    #                                         (default: 4000; keep under Linux's 4096-byte
+    #                                         PIPE_BUF, see _otel_metrics_fifo_send)
     #   OTEL_BLRP_SCHEDULE_DELAY            - batch mode: max ms between exports (default: 5000,
     #                                         rounded up to whole seconds)
     #   OTEL_BLRP_MAX_EXPORT_BATCH_SIZE     - batch mode: export as soon as this many records
@@ -1688,13 +2045,25 @@ otel_init() {
     trap '_otel_shutdown; trap - SIGTERM; kill -SIGTERM $$' SIGTERM 2>/dev/null || true
     trap '_otel_shutdown; trap - SIGINT;  kill -SIGINT  $$' SIGINT  2>/dev/null || true
 
+    # Must be set before forking the background daemon below: that fork
+    # copies this shell's variables as of the fork instant, so if this were
+    # set after, the daemon subshell's own copy of _OTEL_INITIALIZED would be
+    # stuck at "0" forever -- and every guard of the form
+    # `[ "$_OTEL_INITIALIZED" = "0" ] && otel_init` (e.g. in
+    # otel_metrics_export_raw) would re-run otel_init from *inside* the
+    # daemon, recursively spawning another tmpdir/fifo/aggregator/daemon.
+    _OTEL_INITIALIZED=1
+
     # Optionally start background flush daemon
     # Set OTEL_SHELL_BATCH_MODE=true to enable buffered batching
     if _otel_is_true "${OTEL_SHELL_BATCH_MODE:-false}"; then
         _OTEL_BATCH_MODE=1
+        _OTEL_METRIC_LINE_MAX="${OTEL_SHELL_METRIC_LINE_MAX:-4000}"
+        # Before the timer daemon: it inherits fd 9 (opened in
+        # _otel_metrics_fifo_start) only if this runs first.
+        _otel_metrics_fifo_start
         _otel_start_background_flush
     fi
 
-    _OTEL_INITIALIZED=1
     _otel_debug "OTel Shell SDK ${_OTEL_VERSION} initialized (service=${_OTEL_SERVICE_NAME}, logs=${_OTEL_LOGS_EXPORTER}, traces=${_OTEL_TRACES_EXPORTER}, metrics=${_OTEL_METRICS_EXPORTER})"
 }

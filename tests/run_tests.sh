@@ -788,7 +788,12 @@ cat > "${_MF_DIR}/bin/curl" <<'STUB'
 cfg=""; f=""
 while [ $# -gt 0 ]; do case "$1" in --config) cfg="$2";; --data-binary) f="${2#@}";; esac; shift; done
 if grep -q 'v1/metrics' "$cfg"; then
-    echo "metrics $(grep -o '"description":' "$f" | wc -l | tr -d ' ')" >> "$CURL_LOG"
+    # Count Metric objects by their "unit" field: present exactly once per
+    # Metric (gauge/sum/histogram) in both the per-file and fifo-aggregator
+    # serializers, unlike "description" which the fifo aggregator omits
+    # when empty (both are valid OTLP: description defaults to "" and a
+    # default-valued proto3 field may be omitted in JSON).
+    echo "metrics $(grep -o '"unit":' "$f" | wc -l | tr -d ' ')" >> "$CURL_LOG"
 else
     echo "logs $(grep -o '"timeUnixNano"' "$f" | wc -l | tr -d ' ')" >> "$CURL_LOG"
 fi

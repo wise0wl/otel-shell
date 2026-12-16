@@ -419,5 +419,6 @@ Apache License 2.0. See [LICENSE](LICENSE).
 | `.github/workflows/` | `test.yml`, `release.yml`, `packages.yml` |
 | `examples/basic-logs.sh`, `basic-traces.sh`, `basic-metrics.sh` | one runnable example per signal |
 | `examples/otel-wrap.sh` | run a command and ship its output as logs |
+| `examples/distributed-tracing-curl.sh` | propagate a span's `traceparent` to `curl`, by hand and via an alias |
 | `tests/run_tests.sh` | unit and integration tests |
 | `opentelemetry-specification/` | reference copy of the OTel specification |
