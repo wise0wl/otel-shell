@@ -1,19 +1,23 @@
 Architectures: all
 Codename: trixie
 Components: main
-Date: Mon, 14 Dec 2026 23:46:58 +0000
+Date: Wed, 16 Dec 2026 19:12:38 +0000
 Label: otel-shell
 Origin: otel-shell
 Suite: trixie
 MD5Sum:
- fc1a16ef60d6baa6d39034a30551ab9e              917 main/binary-all/Packages
- 21bebc19b6e4aa6c0c876086c64e4533              607 main/binary-all/Packages.gz
+ d9eda4cfcf8bedb1f28acba314048354             1064 Release
+ b86eb37e98c9cb1450e3f95107ab8770             1834 main/binary-all/Packages
+ ca7c032980edc990cee8bbe619017c78              816 main/binary-all/Packages.gz
 SHA1:
- bd9f75c9e6928a02382bb5db8dcce1341a8a704d              917 main/binary-all/Packages
- 7ff5cd045b8a898723570c14f36448ba74d46bb0              607 main/binary-all/Packages.gz
+ 08c213e609a0af69d00ec738bef8e2388f110323             1064 Release
+ 80185388a27d9d8dd0bfa7d9eed219e8009584c6             1834 main/binary-all/Packages
+ 5f1ee7f0c234faee30de58b87f88a0dc41fe92b2              816 main/binary-all/Packages.gz
 SHA256:
- 834f104d86459829c00960e9a7309ca0136a3c46144c81eec0e591ff194d5aa3              917 main/binary-all/Packages
- 2d436fe99dd2560404ba11a2421ae7b08fb207c086bb00e39966ad47a92fb054              607 main/binary-all/Packages.gz
+ 89a380906163b755e280b6237bd94b46a86f5ab13146b8919c53f3ad301777a1             1064 Release
+ ab9c672c594db38ffb5966c4eb2a71f10dcd1daf62af5da43b60667f0cd4c8b4             1834 main/binary-all/Packages
+ ad3679b864c90ebe0c2f0638ef9ef35dff758ef40be2f8c62fb45b98783b5b3d              816 main/binary-all/Packages.gz
 SHA512:
- 91e491e0e966ee4bd14585eea21ae295f0dd98f08974a5d8f9e1e782127dcfbb845d30bc54035e1b07640cd448c9f4b820c842afa012b4c56a7a95b298838e4f              917 main/binary-all/Packages
- 02df303cba245d62c68fbbca7d1e2e30fc8871e0394bce9d6abfa90fa8fa3f0b3f2e2b3dbed2050928739bb7b3b1ca243bcbb277f8b64f858978f8beda147888              607 main/binary-all/Packages.gz
+ 57f2ee7cc3597f6c7966cdc3e84820ec57b3a47c6b336b85c6582fab54acb845d4effcee2b889abebe10fec7b5b8029c58a5a53357890ed790f318c7dc2f1a89             1064 Release
+ 4b2307eabe81bd95a7589b2b1b8db58b9f7af5c7e82240e72e92cb92a141f456b5e872c3e807dd7e2fbee259bfe175b36b623f0799b9c5fafa1d3bbe62bef753             1834 main/binary-all/Packages
+ b8ed062a6568f0d11c0e2d8d770918a455a3d51bbc44ec20b23e4ad1bf9b1f2ba8ff92245eddb99a902713be886a2f8442e7b4a35c11da617078e9447906daa5              816 main/binary-all/Packages.gz

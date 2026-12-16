@@ -4,26 +4,30 @@ Hash: SHA512
 Architectures: all
 Codename: bookworm
 Components: main
-Date: Mon, 14 Dec 2026 23:46:56 +0000
+Date: Wed, 16 Dec 2026 19:12:36 +0000
 Label: otel-shell
 Origin: otel-shell
 Suite: bookworm
 MD5Sum:
- 55b7ed0f3abad7e0e34c87d6aa58cf1d              919 main/binary-all/Packages
- 914c3cbb8c3c73b1e085d36f11a9ac84              613 main/binary-all/Packages.gz
+ 70a8c333e7b6bd5f6975556f2375dabe             1068 Release
+ 6d21c7b8ee7138b6a0134a1cb6528eb5             1838 main/binary-all/Packages
+ 3f2ccea3a9de5b90f1eb845fdcde95d8              819 main/binary-all/Packages.gz
 SHA1:
- a09cc0201ddbeec6aa8c1497787b606ef3e12b6b              919 main/binary-all/Packages
- bd27324a573c2a566a0dd01a58e3d3778e7207e2              613 main/binary-all/Packages.gz
+ 0d59820ad502859cca7ce1e4b7889aa417fd820a             1068 Release
+ 39d67f4fd14872974a5467e2ab5817df1a99aecd             1838 main/binary-all/Packages
+ f59cbb380a43966f011f7492b4f6917756bc5951              819 main/binary-all/Packages.gz
 SHA256:
- 6effee123781ff3137dc840ab9f1deb86e4cc6b84de35c601ac00bb9ec8fa987              919 main/binary-all/Packages
- edbbdb9a8aa3f21c763c76ca5f60c7a842ef1eefd150b9b3edfb2f16ec3dbf08              613 main/binary-all/Packages.gz
+ 35e49905e2c48c615a001c65178154057d574524e248fd604b7b5548496e2f42             1068 Release
+ 4de192d47c0d31bc5cfc7ef998c870404875660bd9e3281b17346d008596586a             1838 main/binary-all/Packages
+ 6f603fabd60542423df379b8d9557714522608d12ad42b64d0c016e0ec96a620              819 main/binary-all/Packages.gz
 SHA512:
- 5f0095fa8bb15b0f9e7ae9960a7b649f4205620e29d3eac762db823abbc39102a9b025b02673f74e1bbb3cd0afdb6257db69418fe18ad4fb8e1fb5a8677d20f4              919 main/binary-all/Packages
- 2f75c95cb2c96c1a2dd940a9d950d480b16c0b3c37b4e53d2f6596c27e7124568922f67251170ed0796182a450d29095b189bc77f1e3114948293251f65b76e0              613 main/binary-all/Packages.gz
+ 134597cdc614069064725094d98022418b124110d82c8f4e09afebbb04311c70d696bac64795bf2ae8bb9dad73ecdaf72fe45af00384322735384105976f13b6             1068 Release
+ 119c4afc84d02f0ff9050469b94b0eefb237c94dc2ac909f0adfc700d0d1359d2290b83df2df1028e29f52e94b6ca06ccb8b8716550312fa2e615ab0e6ee5613             1838 main/binary-all/Packages
+ aecd55d929be82460e8fe5f0bd0188f7dab293b43373f74bdf36b9aeb27ce86ebc50b9a60f09d1e7687f9962c755ebc2954028370029a1fe433526dbe9bbe0e8              819 main/binary-all/Packages.gz
 -----BEGIN PGP SIGNATURE-----
 
-iHUEARYKAB0WIQS1N7hptHz+cyfwP0gLbJxwO2YbWgUCayB/8AAKCRALbJxwO2Yb
-WtZQAP0WuKO/ta1LAaoWtlVYZKS1D2Ezj87Ni19q1GIBVYU02gEA4Uc3G61Rg8Hy
-ro3hV3SQJaNtcKQWw75ea8TrnJpJaw8=
-=w6kN
+iHUEARYKAB0WIQS1N7hptHz+cyfwP0gLbJxwO2YbWgUCayLipAAKCRALbJxwO2Yb
+WpUeAP0c2F+lwQKuHdQsAd/yv3Jt/ciBl6jodc/IxkkjCdbPHQEA2nzSnaMngZKZ
+2fapZLcaEatCwt+Reg3JcWQ1vTzq/ww=
+=5lOE
 -----END PGP SIGNATURE-----
